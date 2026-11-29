@@ -9,6 +9,16 @@ const path = require('path');
 const crypto = require('crypto');
 const ethers = require('ethers');
 
+let archiveMatchPermanently = async () => null;
+try {
+    const archiver = require('./perma-archive');
+    if (archiver && typeof archiver.archiveMatchPermanently === 'function') {
+        archiveMatchPermanently = archiver.archiveMatchPermanently;
+    }
+} catch (err) {
+    console.warn('[ARCHIVE] ./perma-archive.js not found — permanent Arweave archiving skipped.');
+}
+
 const SOCIAL_DB_FILE = path.join(__dirname, 'social_db.json');
 const DEFAULT_PRIVACY = {
     challenges: 'everyone', // 'everyone' | 'friends' | 'nobody'
@@ -637,12 +647,39 @@ function createSocialServer(deps) {
             wagerEth: Number(wagerEth || 0),
             pgn: String(pgn || ''),
             moveCount: Number(moveCount || 0),
+            arweaveTxId: null,
             timestamp: Date.now()
         };
 
-        if (!db.matches.some(m => m.matchId === matchRecord.matchId)) {
+        let storedRecord = db.matches.find(m => m.matchId === matchRecord.matchId);
+        if (!storedRecord) {
             db.matches.unshift(matchRecord);
             if (db.matches.length > 2000) db.matches.length = 2000;
+            storedRecord = matchRecord;
+        }
+
+        // Fire-and-forget permanent Arweave PGN archival (never blocks match settlement)
+        if (!storedRecord.arweaveTxId && storedRecord.pgn && storedRecord.moveCount >= 2) {
+            Promise.resolve()
+                .then(() => archiveMatchPermanently(storedRecord))
+                .then((res) => {
+                    if (res && res.txId) {
+                        storedRecord.arweaveTxId = res.txId;
+                        storedRecord.archivedAt = Date.now();
+                        saveDb();
+                        const archiveEvent = {
+                            type: 'MATCH_ARCHIVED',
+                            matchId: storedRecord.matchId,
+                            arweaveTxId: res.txId,
+                            url: res.url
+                        };
+                        if (wWhite) sendToWallet(wWhite, archiveEvent);
+                        if (wBlack) sendToWallet(wBlack, archiveEvent);
+                    }
+                })
+                .catch((err) => {
+                    console.warn('[ARCHIVE] Background archive error:', err.message);
+                });
         }
 
         if (wWhite) {
@@ -801,6 +838,7 @@ function createSocialServer(deps) {
                     wagerEth: m.wagerEth,
                     pgn: m.pgn,
                     moveCount: m.moveCount,
+                    arweaveTxId: m.arweaveTxId || null,
                     timestamp: m.timestamp
                 });
             }

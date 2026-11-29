@@ -937,3 +937,30 @@
     padding-bottom: 8px;
     margin-bottom: 8px;
 }
+
+
+/* --- Permanent Arweave On-Chain PGN Badge in Player Dossier --- */
+.prof-game-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+}
+
+.btn-arweave-proof {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    text-decoration: none;
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(16, 185, 129, 0.55);
+    color: #34d399;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.btn-arweave-proof:hover {
+    background: rgba(16, 185, 129, 0.3);
+    border-color: #34d399;
+    color: #ecfdf5;
+}

@@ -1032,7 +1032,10 @@
                                 ${esc(formatTimeControlLabel(g.timeControl))}${stakeTag} • ${esc(g.reason.replace(/_/g, ' '))} • ${timeAgo(g.timestamp)}
                             </div>
                         </div>
-                        ${g.pgn ? `<button class="btn-icon-xs" data-analyze-game-idx="${idx}" title="Open in Analysis Board">🔍 Analyze</button>` : ''}
+                        <div class="prof-game-actions">
+                            ${g.arweaveTxId ? `<a class="btn-icon-xs btn-arweave-proof" href="https://arweave.net/${esc(g.arweaveTxId)}" target="_blank" rel="noopener noreferrer" title="View Immutable On-Chain PGN Record on Arweave">🔗 On-Chain PGN</a>` : ''}
+                            ${g.pgn ? `<button class="btn-icon-xs" data-analyze-game-idx="${idx}" title="Open in Analysis Board">🔍 Analyze</button>` : ''}
+                        </div>
                     </div>
                 `);
             });
@@ -1550,6 +1553,15 @@
                     state.activityFeed.unshift(data.event);
                     if (state.activityFeed.length > 30) state.activityFeed.length = 30;
                     renderActivityFeed();
+                }
+                return true;
+
+            case 'MATCH_ARCHIVED':
+                if (data.arweaveTxId) {
+                    notifyToast('📜 Match PGN archived forever on Arweave!', 'success', 4500);
+                    if (state.activeProfile && !$('#player-profile-modal').hasClass('hidden-element')) {
+                        sendSocial({ type: 'GET_PROFILE', wallet: state.activeProfile.wallet });
+                    }
                 }
                 return true;
 
