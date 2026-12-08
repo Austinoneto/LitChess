@@ -1,7 +1,12 @@
 /**
  * ============================================================================
- * LITCHESS SOCIAL, PRESENCE, DMs, CLUBS & DIRECT CHALLENGE ENGINE
+ * LITCHESS SOCIAL, PRESENCE, DMs, CLUBS & DIRECT CHALLENGE ENGINE (HARDENED)
  * File: social-server.js (Imported by server.js)
+ * Security & Reliability Upgrades:
+ *  - Serialized & debounced atomic persistence queue (prevents concurrent .tmp corruption)
+ *  - Expiring 24h delegated session key verification via server.js verifier
+ *  - Zero private key handling in DIRECT_CHALLENGE_SEND (accepts challengeSignature only)
+ *  - Graceful flush() hook for SIGTERM/SIGINT shutdown
  * ============================================================================
  */
 
@@ -21,21 +26,21 @@ try {
 
 const SOCIAL_DB_FILE = path.join(__dirname, 'social_db.json');
 const DEFAULT_PRIVACY = {
-    challenges: 'everyone', // 'everyone' | 'friends' | 'nobody'
-    dms: 'everyone'         // 'everyone' | 'friends' | 'nobody'
+    challenges: 'everyone',
+    dms: 'everyone'
 };
 
 function createEmptyDb() {
     return {
-        users: {},          // wallet -> { wallet, username, privacy, notes, clubId, totalZkLtcWon, currentStreak, bestStreak, lastSeen, createdAt }
-        friendships: [],    // { id, requester, recipient, status: 'pending'|'accepted'|'blocked', createdAt, updatedAt }
-        follows: [],        // { follower, target, createdAt }
-        directMessages: [], // { id, threadId, sender, senderName, recipient, recipientName, body, readAt, createdAt }
-        matches: [],        // { matchId, white, black, whiteName, blackName, winner, winnerColor, reason, timeControl, isPaid, wagerEth, pgn, moveCount, timestamp }
-        clubs: {},          // clubId -> { id, name, tag, description, owner, members: [], messages: [], createdAt }
-        activityFeed: [],   // { id, actor, actorName, actorClubTag, kind, text, matchId, clubId, createdAt }
-        reports: [],        // { id, reporter, target, reason, createdAt }
-        pendingClaims: []   // { id, wallet, kind, matchId, amount, label, reason, status, createdAt }
+        users: {},
+        friendships: [],
+        follows: [],
+        directMessages: [],
+        matches: [],
+        clubs: {},
+        activityFeed: [],
+        reports: [],
+        pendingClaims: []
     };
 }
 
@@ -51,15 +56,49 @@ function createSocialServer(deps) {
         sendSafe,
         RESTRICTED_WORDS = [],
         createDirectFreeRoom,
-        registerMatchTcHint
+        registerMatchTcHint,
+        verifyDelegatedOrDirectSignature
     } = deps;
 
-    // =========================================================================
-    // 1. PERSISTENT DATABASE (PostgreSQL via storage.js, or local social_db.json)
-    // =========================================================================
     let db = createEmptyDb();
-    const onlineSockets = new Map();    // wallet -> Set<ws>
-    const directChallenges = new Map(); // challengeId -> challengeObj
+    const onlineSockets = new Map();
+    const directChallenges = new Map();
+
+    // Serialized debounced persistence queue to prevent .tmp race conditions
+    let saveQueue = Promise.resolve();
+    let saveTimer = null;
+    let dirty = false;
+
+    function executeSaveNow() {
+        dirty = false;
+        saveQueue = saveQueue
+            .then(() => storage.saveJSON('social_db', SOCIAL_DB_FILE, db))
+            .catch(err => console.error('[SOCIAL] Persist error:', err.message));
+        return saveQueue;
+    }
+
+    function saveDb() {
+        dirty = true;
+        if (!saveTimer) {
+            saveTimer = setTimeout(() => {
+                saveTimer = null;
+                if (dirty) executeSaveNow();
+            }, 250);
+        }
+        return saveQueue;
+    }
+
+    async function flush() {
+        if (saveTimer) {
+            clearTimeout(saveTimer);
+            saveTimer = null;
+        }
+        if (dirty) {
+            await executeSaveNow();
+        } else {
+            await saveQueue;
+        }
+    }
 
     async function init() {
         try {
@@ -85,10 +124,6 @@ function createSocialServer(deps) {
             console.error('[SOCIAL] Failed to initialize social DB — starting clean:', err.message);
             db = createEmptyDb();
         }
-    }
-
-    function saveDb() {
-        return storage.saveJSON('social_db', SOCIAL_DB_FILE, db);
     }
 
     function upsertPendingClaim(wallet, claimData) {
@@ -145,7 +180,6 @@ function createSocialServer(deps) {
                 activeOutgoingIds.add(String(ch.matchId).toLowerCase());
             }
         }
-        // Any paid challenge still in pendingClaims that is NOT currently an active live invite is ready to claim/refund
         return db.pendingClaims
             .filter(c => c.wallet === w)
             .map(c => ({
@@ -480,7 +514,7 @@ function createSocialServer(deps) {
                     isPaid: ch.isPaid,
                     stake: ch.stake,
                     matchId: ch.matchId,
-                    ephemeralPrivateKey: ch.ephemeralPrivateKey || null,
+                    challengeSignature: ch.challengeSignature || null,
                     expiresAt: ch.expiresAt
                 });
             }
@@ -658,7 +692,6 @@ function createSocialServer(deps) {
             storedRecord = matchRecord;
         }
 
-        // Fire-and-forget permanent Arweave PGN archival (never blocks match settlement)
         if (!storedRecord.arweaveTxId && storedRecord.pgn && storedRecord.moveCount >= 2) {
             Promise.resolve()
                 .then(() => archiveMatchPermanently(storedRecord))
@@ -832,7 +865,7 @@ function createSocialServer(deps) {
                     blackName: m.blackName,
                     result: resultForTarget,
                     winnerColor: m.winnerColor,
-                    reason: m.reason,
+                    reason: m.reason || 'completed',
                     timeControl: m.timeControl,
                     isPaid: m.isPaid,
                     wagerEth: m.wagerEth,
@@ -956,7 +989,7 @@ function createSocialServer(deps) {
     async function handleMessage(ws, message) {
         const { type } = message;
 
-        // ---------- 1. ZERO-POPUP SOCIAL AUTHENTICATION ----------
+        // ---------- 1. ZERO-POPUP SOCIAL AUTHENTICATION (EXPIRING DELEGATE SAFE) ----------
         if (type === 'AUTH_SOCIAL') {
             const cleanWallet = normalizeWallet(message.wallet);
             if (!cleanWallet || !message.signature) {
@@ -968,24 +1001,22 @@ function createSocialServer(deps) {
                 const expectedAuthMsg = `LITCHESS_SOCIAL_${cleanWallet}_${ws.socialNonce}`;
                 let recovered = null;
 
-                if (message.delegateAddress && message.delegateSignature) {
-                    const cleanDelegate = normalizeWallet(message.delegateAddress);
-                    if (!cleanDelegate) throw new Error('Invalid delegate address');
-                    const expectedDelegateMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}`;
-                    const delegateSigner = ethers.verifyMessage(expectedDelegateMsg, message.delegateSignature).toLowerCase();
-                    const nonceSigner = ethers.verifyMessage(expectedAuthMsg, message.signature).toLowerCase();
-                    if (delegateSigner === cleanWallet && nonceSigner === cleanDelegate) {
-                        recovered = cleanWallet;
-                    }
+                if (typeof verifyDelegatedOrDirectSignature === 'function') {
+                    recovered = verifyDelegatedOrDirectSignature({
+                        wallet: cleanWallet,
+                        expectedActionMsg: expectedAuthMsg,
+                        signature: message.signature,
+                        delegateAddress: message.delegateAddress,
+                        delegateSignature: message.delegateSignature,
+                        delegateExpiresAt: message.delegateExpiresAt
+                    });
                 } else {
                     const directSigner = ethers.verifyMessage(expectedAuthMsg, message.signature).toLowerCase();
-                    if (directSigner === cleanWallet) {
-                        recovered = cleanWallet;
-                    }
+                    if (directSigner === cleanWallet) recovered = cleanWallet;
                 }
 
                 if (recovered !== cleanWallet) {
-                    sendSafe(ws, { type: 'SOCIAL_ERROR', reason: 'Invalid social signature.' });
+                    sendSafe(ws, { type: 'SOCIAL_ERROR', reason: 'Invalid or expired social signature.' });
                     return true;
                 }
 
@@ -1011,7 +1042,7 @@ function createSocialServer(deps) {
                     u.username = resolvedName;
                     usernameToAddress.set(resolvedName.toLowerCase(), cleanWallet);
                 }
-                await saveDb();
+                saveDb();
 
                 sendSafe(ws, { type: 'SOCIAL_AUTH_OK', wallet: cleanWallet, username: getDisplayName(cleanWallet) });
                 sendSafe(ws, buildFriendsSyncPayload(cleanWallet));
@@ -1023,7 +1054,7 @@ function createSocialServer(deps) {
             return true;
         }
 
-        // ---------- 2. PRESENCE STATUS UPDATE (Online <-> Away) ----------
+        // ---------- 2. PRESENCE STATUS UPDATE ----------
         if (type === 'PRESENCE_SET') {
             if (!ws.socialWallet) return true;
             const nextState = message.status === 'away' ? 'away' : 'online';
@@ -1034,7 +1065,7 @@ function createSocialServer(deps) {
             return true;
         }
 
-        // ---------- 3. MULTI-RESULT FUZZY SEARCH (Works for Guests & Authed) ----------
+        // ---------- 3. MULTI-RESULT FUZZY SEARCH ----------
         if (type === 'SEARCH_USERS') {
             const rawQuery = String(message.query || '').trim();
             const query = rawQuery.toLowerCase();
@@ -1044,7 +1075,6 @@ function createSocialServer(deps) {
             }
 
             const candidateWallets = new Set();
-
             for (const w of Object.keys(db.users)) candidateWallets.add(w.toLowerCase());
             for (const w of Object.keys(playerRatings)) candidateWallets.add(w.toLowerCase());
             for (const w of onlineSockets.keys()) candidateWallets.add(w.toLowerCase());
@@ -1161,7 +1191,7 @@ function createSocialServer(deps) {
             return true;
         }
 
-        // ---------- 6. CLUBS LIST & DETAILS (Readable by anyone) ----------
+        // ---------- 6. CLUBS LIST & DETAILS ----------
         if (type === 'CLUB_LIST') {
             const clubs = Object.values(db.clubs)
                 .map(c => buildClubSummary(c, false))
@@ -1187,7 +1217,7 @@ function createSocialServer(deps) {
         }
 
         // =====================================================================
-        // AUTHENTICATED SOCIAL ACTIONS BELOW THIS LINE
+        // AUTHENTICATED SOCIAL ACTIONS
         // =====================================================================
         const AUTH_ONLY_TYPES = new Set([
             'FRIENDS_SYNC_REQUEST',
@@ -1225,13 +1255,11 @@ function createSocialServer(deps) {
 
         const me = ws.socialWallet;
 
-        // ---------- FRIENDS SYNC REQUEST ----------
         if (type === 'FRIENDS_SYNC_REQUEST') {
             sendSafe(ws, buildFriendsSyncPayload(me));
             return true;
         }
 
-        // ---------- PERSISTENT CLAIMABLE STAKES / REFUNDS ----------
         if (type === 'CLAIM_REGISTER') {
             const matchId = String(message.matchId || '').trim();
             if (!/^0x[0-9a-fA-F]{64}$/.test(matchId)) return true;
@@ -1255,7 +1283,6 @@ function createSocialServer(deps) {
             return true;
         }
 
-        // ---------- FRIEND REQUEST SEND ----------
         if (type === 'FRIEND_REQUEST_SEND') {
             const target = normalizeWallet(message.targetWallet);
             if (!target || target === me) {
@@ -1280,7 +1307,7 @@ function createSocialServer(deps) {
                 if (existing.status === 'pending' && existing.requester === target) {
                     existing.status = 'accepted';
                     existing.updatedAt = Date.now();
-                    await saveDb();
+                    saveDb();
                     sendToWallet(target, { type: 'SOCIAL_INFO', message: `${getDisplayName(me)} accepted your friend request!` });
                     pushSyncToWallet(me);
                     pushSyncToWallet(target);
@@ -1302,7 +1329,7 @@ function createSocialServer(deps) {
                 updatedAt: Date.now()
             };
             db.friendships.push(reqRecord);
-            await saveDb();
+            saveDb();
 
             sendToWallet(target, {
                 type: 'FRIEND_REQUEST_RECEIVED',
@@ -1322,7 +1349,6 @@ function createSocialServer(deps) {
             return true;
         }
 
-        // ---------- FRIEND REQUEST RESPOND (accept / decline / cancel) ----------
         if (type === 'FRIEND_REQUEST_RESPOND') {
             const { requestId, action } = message;
             const idx = db.friendships.findIndex(f => f.id === requestId && f.status === 'pending');
@@ -1339,7 +1365,7 @@ function createSocialServer(deps) {
                 }
                 reqRecord.status = 'accepted';
                 reqRecord.updatedAt = Date.now();
-                await saveDb();
+                saveDb();
                 sendToWallet(reqRecord.requester, {
                     type: 'SOCIAL_INFO',
                     message: `${getDisplayName(me)} accepted your friend request!`
@@ -1356,7 +1382,7 @@ function createSocialServer(deps) {
                     return true;
                 }
                 db.friendships.splice(idx, 1);
-                await saveDb();
+                saveDb();
                 sendSafe(ws, { type: 'SOCIAL_INFO', message: 'Friend request declined.' });
                 pushSyncToWallet(me);
                 pushSyncToWallet(reqRecord.requester);
@@ -1370,7 +1396,7 @@ function createSocialServer(deps) {
                 }
                 const target = reqRecord.recipient;
                 db.friendships.splice(idx, 1);
-                await saveDb();
+                saveDb();
                 sendSafe(ws, { type: 'SOCIAL_INFO', message: 'Friend request cancelled.' });
                 pushSyncToWallet(me);
                 pushSyncToWallet(target);
@@ -1379,7 +1405,6 @@ function createSocialServer(deps) {
             return true;
         }
 
-        // ---------- FRIEND REMOVE ----------
         if (type === 'FRIEND_REMOVE') {
             const target = normalizeWallet(message.targetWallet);
             if (!target) return true;
@@ -1389,7 +1414,7 @@ function createSocialServer(deps) {
                     ((f.requester === me && f.recipient === target) || (f.requester === target && f.recipient === me)))
             );
             if (db.friendships.length !== before) {
-                await saveDb();
+                saveDb();
                 sendSafe(ws, { type: 'SOCIAL_INFO', message: `Removed ${getDisplayName(target)} from friends.` });
                 pushSyncToWallet(me);
                 pushSyncToWallet(target);
@@ -1397,7 +1422,6 @@ function createSocialServer(deps) {
             return true;
         }
 
-        // ---------- FOLLOW TOGGLE (One-way Lichess-style follow) ----------
         if (type === 'FOLLOW_TOGGLE') {
             const target = normalizeWallet(message.targetWallet);
             if (!target || target === me) return true;
@@ -1408,19 +1432,18 @@ function createSocialServer(deps) {
             const idx = db.follows.findIndex(f => f.follower === me && f.target === target);
             if (idx !== -1) {
                 db.follows.splice(idx, 1);
-                await saveDb();
+                saveDb();
                 sendSafe(ws, { type: 'SOCIAL_INFO', message: `Unfollowed ${getDisplayName(target)}.` });
             } else {
                 ensureSocialUser(target);
                 db.follows.push({ follower: me, target, createdAt: Date.now() });
-                await saveDb();
+                saveDb();
                 sendSafe(ws, { type: 'SOCIAL_INFO', message: `Now following ${getDisplayName(target)}!` });
             }
             pushSyncToWallet(me);
             return true;
         }
 
-        // ---------- BLOCK / UNBLOCK / REPORT ----------
         if (type === 'USER_BLOCK') {
             const target = normalizeWallet(message.targetWallet);
             if (!target || target === me) return true;
@@ -1438,7 +1461,7 @@ function createSocialServer(deps) {
                 createdAt: Date.now(),
                 updatedAt: Date.now()
             });
-            await saveDb();
+            saveDb();
             sendSafe(ws, { type: 'SOCIAL_INFO', message: `Blocked ${getDisplayName(target)}.` });
             pushSyncToWallet(me);
             pushSyncToWallet(target);
@@ -1451,7 +1474,7 @@ function createSocialServer(deps) {
             db.friendships = db.friendships.filter(f =>
                 !(f.status === 'blocked' && f.requester === me && f.recipient === target)
             );
-            await saveDb();
+            saveDb();
             sendSafe(ws, { type: 'SOCIAL_INFO', message: `Unblocked ${getDisplayName(target)}.` });
             pushSyncToWallet(me);
             return true;
@@ -1469,18 +1492,17 @@ function createSocialServer(deps) {
                 createdAt: Date.now()
             });
             if (db.reports.length > 500) db.reports.shift();
-            await saveDb();
+            saveDb();
             sendSafe(ws, { type: 'SOCIAL_INFO', message: 'Report submitted to LitChess moderation.' });
             return true;
         }
 
-        // ---------- PRIVACY SETTINGS & SCOUTING NOTES ----------
         if (type === 'PRIVACY_UPDATE') {
             const u = ensureSocialUser(me);
             const allowed = ['everyone', 'friends', 'nobody'];
             if (allowed.includes(message.challenges)) u.privacy.challenges = message.challenges;
             if (allowed.includes(message.dms)) u.privacy.dms = message.dms;
-            await saveDb();
+            saveDb();
             sendSafe(ws, { type: 'SOCIAL_INFO', message: 'Privacy preferences saved.' });
             pushSyncToWallet(me);
             return true;
@@ -1493,12 +1515,12 @@ function createSocialServer(deps) {
             const note = String(message.note || '').trim().slice(0, 300);
             if (note) u.notes[target] = note;
             else delete u.notes[target];
-            await saveDb();
+            saveDb();
             sendSafe(ws, { type: 'SOCIAL_INFO', message: 'Private scouting note saved.' });
             return true;
         }
 
-        // ---------- DIRECT IN-APP CHALLENGES (Free & Wagered zkLTC) ----------
+        // ---------- DIRECT IN-APP CHALLENGES (PRE-SIGNED — NO PRIVATE KEY TRANSMISSION) ----------
         if (type === 'DIRECT_CHALLENGE_SEND') {
             const target = normalizeWallet(message.targetWallet);
             if (!target || target === me) {
@@ -1527,10 +1549,11 @@ function createSocialServer(deps) {
             const isPaid = !!message.isPaid;
             const stake = isPaid ? String(message.stake || '0.01') : '0';
             const matchId = isPaid ? String(message.matchId || '') : null;
-            const ephemeralPrivateKey = isPaid ? String(message.ephemeralPrivateKey || '') : null;
 
-            if (isPaid && (!/^0x[0-9a-fA-F]{64}$/.test(matchId) || !ephemeralPrivateKey)) {
-                sendSafe(ws, { type: 'SOCIAL_ERROR', reason: 'Invalid staked challenge parameters.' });
+            // Only store a pre-signed challengeSignature (NEVER accept or relay ephemeralPrivateKey)
+            const challengeSignature = isPaid ? String(message.challengeSignature || '') : null;
+            if (isPaid && (!/^0x[0-9a-fA-F]{64}$/.test(matchId) || !/^0x[0-9a-fA-F]{130}$/.test(challengeSignature))) {
+                sendSafe(ws, { type: 'SOCIAL_ERROR', reason: 'Invalid staked challenge parameters or missing pre-signature.' });
                 return true;
             }
 
@@ -1569,7 +1592,7 @@ function createSocialServer(deps) {
                 isPaid,
                 stake,
                 matchId,
-                ephemeralPrivateKey,
+                challengeSignature,
                 createdAt: now,
                 expiresAt: now + ttlMs,
                 timeoutHandle: setTimeout(() => expireDirectChallenge(challengeId), ttlMs)
@@ -1589,7 +1612,7 @@ function createSocialServer(deps) {
                     isPaid,
                     stake,
                     matchId,
-                    ephemeralPrivateKey,
+                    challengeSignature,
                     expiresAt: ch.expiresAt
                 }
             });
@@ -1785,7 +1808,7 @@ function createSocialServer(deps) {
                 const dropIdx = db.directMessages.findIndex(m => m.id === oldestId);
                 if (dropIdx !== -1) db.directMessages.splice(dropIdx, 1);
             }
-            await saveDb();
+            saveDb();
 
             const payload = { type: 'DM_RECEIVED', message: msgObj };
             sendToWallet(me, payload);
@@ -1811,7 +1834,7 @@ function createSocialServer(deps) {
                 }
             }
             if (markedAny) {
-                await saveDb();
+                saveDb();
                 pushSyncToWallet(me);
             }
 
@@ -1838,8 +1861,7 @@ function createSocialServer(deps) {
                 }
             }
             if (changed) {
-                await saveDb();
-                pushSyncToWallet(me);
+                saveDb();
             }
             return true;
         }
@@ -1881,7 +1903,7 @@ function createSocialServer(deps) {
                 createdAt: Date.now()
             };
             u.clubId = clubId;
-            await saveDb();
+            saveDb();
 
             emitActivityEvent(me, 'club', `founded club [${rawTag}] ${name}`, { clubId });
             sendSafe(ws, { type: 'CLUB_DETAILS_DATA', club: buildClubSummary(db.clubs[clubId], true) });
@@ -1905,7 +1927,7 @@ function createSocialServer(deps) {
                 club.members.push(me);
             }
             u.clubId = clubId;
-            await saveDb();
+            saveDb();
 
             emitActivityEvent(me, 'club', `joined club [${club.tag}] ${club.name}`, { clubId });
             sendSafe(ws, { type: 'CLUB_DETAILS_DATA', club: buildClubSummary(club, true) });
@@ -1925,7 +1947,7 @@ function createSocialServer(deps) {
                 club.owner = club.members[0];
             }
             u.clubId = null;
-            await saveDb();
+            saveDb();
             sendSafe(ws, { type: 'SOCIAL_INFO', message: `Left club [${club.tag}].` });
             pushSyncToWallet(me);
             notifyPresenceChange(me);
@@ -1956,7 +1978,7 @@ function createSocialServer(deps) {
             club.messages = club.messages || [];
             club.messages.push(msg);
             if (club.messages.length > 60) club.messages.shift();
-            await saveDb();
+            saveDb();
 
             for (const memberWallet of club.members) {
                 sendToWallet(memberWallet, { type: 'CLUB_CHAT_MESSAGE', message: msg });
@@ -1969,6 +1991,7 @@ function createSocialServer(deps) {
 
     return {
         init,
+        flush,
         onConnect,
         onDisconnect,
         handleMessage,

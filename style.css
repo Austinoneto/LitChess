@@ -1,5 +1,5 @@
 /* ==========================================================================
-   LITCHESS INSTITUTIONAL DESIGN SYSTEM (style.css)
+   LITCHESS INSTITUTIONAL DESIGN SYSTEM (style.css) — V3 VAULT & CUBE EDITION
    ========================================================================== */
 :root {
     --bg-deep: #07080c;
@@ -81,13 +81,14 @@ body {
     align-items: center;
     justify-content: center;
     z-index: 5000;
+    padding: 14px;
 }
 
 .modal-card {
     background: var(--bg-panel);
     border: 1px solid #3c4663;
     border-radius: 12px;
-    padding: 28px;
+    padding: 24px 26px;
     width: 100%;
     max-width: 420px;
     box-shadow: 0 24px 60px rgba(0, 0, 0, 0.85);
@@ -105,6 +106,225 @@ body {
     justify-content: flex-end;
     gap: 10px;
     margin-top: 8px;
+}
+
+/* --- Session Vault Modal & Pills --- */
+.vault-modal-card {
+    max-width: 500px;
+    max-height: 90vh;
+    overflow-y: auto;
+}
+
+.btn-vault-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(16, 185, 129, 0.14);
+    border: 1.5px solid #10b981;
+    color: #a7f3d0;
+    padding: 8px 13px;
+    font-size: 12px;
+    font-weight: 800;
+    border-radius: 8px;
+    font-family: monospace;
+}
+
+.btn-vault-pill:hover {
+    background: rgba(16, 185, 129, 0.28);
+    color: #ffffff;
+}
+
+.btn-vault-sm {
+    background: rgba(16, 185, 129, 0.16);
+    border: 1px solid #10b981;
+    color: #6ee7b7;
+    font-family: monospace;
+}
+
+.btn-vault-sm:hover {
+    background: #10b981;
+    color: #05160e;
+}
+
+.vault-notice-banner {
+    background: rgba(245, 158, 11, 0.14);
+    border: 1px solid #f59e0b;
+    color: #fde68a;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+    line-height: 1.45;
+    margin-bottom: 12px;
+}
+
+.vault-balances-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.vault-stat-box {
+    background: #0b0d13;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 10px 12px;
+}
+
+.vault-stat-highlight {
+    border-color: rgba(0, 230, 118, 0.45);
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.1), #0b0d13);
+}
+
+.vault-stat-box small {
+    display: block;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+}
+
+.vault-stat-box strong {
+    font-size: 16px;
+    font-family: monospace;
+    color: #ffffff;
+}
+
+.vault-io-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.vault-io-card {
+    background: #0b0d13;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 10px;
+}
+
+.vault-input-row {
+    display: flex;
+    gap: 6px;
+}
+
+.vault-input-row input {
+    margin-bottom: 0;
+}
+
+.vault-session-section {
+    background: #0b0d13;
+    border: 1px solid #334155;
+    border-radius: 9px;
+    padding: 12px;
+}
+
+.vault-session-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12.5px;
+    font-weight: 800;
+    margin-bottom: 6px;
+}
+
+.vault-badge-active {
+    background: rgba(0, 230, 118, 0.16);
+    border: 1px solid #10b981;
+    color: #34d399;
+    font-size: 10.5px;
+    font-weight: 800;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+
+.vault-badge-inactive {
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid #475569;
+    color: #94a3b8;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+}
+
+.vault-session-meta {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.45;
+    margin-bottom: 10px;
+}
+
+.vault-caps-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.vault-session-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 4px;
+}
+
+.vault-mode-box {
+    background: rgba(16, 185, 129, 0.08);
+    border: 1px solid rgba(16, 185, 129, 0.35);
+    border-radius: 7px;
+    padding: 8px 10px;
+    margin-bottom: 10px;
+}
+
+.vault-check-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: #e2e8f0;
+    cursor: pointer;
+    margin-bottom: 0;
+}
+
+.vault-check-label input {
+    width: auto;
+    margin: 0;
+}
+
+.vault-check-label small {
+    color: #94a3b8;
+}
+
+/* --- Doubling Cube Controls & Badges --- */
+.cube-badge {
+    background: linear-gradient(135deg, rgba(250, 204, 21, 0.2), rgba(245, 158, 11, 0.25));
+    border: 1.5px solid #facc15;
+    color: #fef08a;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 900;
+    font-family: monospace;
+    letter-spacing: 0.4px;
+}
+
+.btn-cube {
+    background: linear-gradient(135deg, #eab308, #f59e0b);
+    color: #140f02;
+    font-weight: 900;
+}
+
+.btn-cube:hover {
+    background: linear-gradient(135deg, #fde047, #fbbf24);
+}
+
+#cube-offer-prompt {
+    background: linear-gradient(135deg, #1f1b10, #1b1f2c);
+    border: 2px solid #facc15;
+    padding: 12px;
+    border-radius: 8px;
+    margin: 8px 0;
+    text-align: center;
+    box-shadow: 0 0 20px rgba(250, 204, 21, 0.22);
 }
 
 /* --- Pawn Promotion Modal (Desktop & Mobile Tap-Friendly) --- */
@@ -1322,6 +1542,10 @@ input:checked + .slider:before { transform: translateX(24px); }
     .homepage-footer {
         justify-content: center;
         text-align: center;
+    }
+    .vault-io-grid,
+    .vault-caps-grid {
+        grid-template-columns: 1fr;
     }
     .match-arena-container {
         max-width: 100%;

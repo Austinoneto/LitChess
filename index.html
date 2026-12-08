@@ -17,6 +17,75 @@
     <div id="incoming-challenge-banner" class="challenge-toast-banner hidden-element"></div>
     <div id="outgoing-challenge-banner" class="challenge-toast-banner challenge-outgoing hidden-element"></div>
 
+    <!-- ====================== SESSION VAULT & ZERO-POPUP KEY MODAL ====================== -->
+    <div id="vault-modal" class="modal-backdrop hidden-element">
+        <div class="modal-card vault-modal-card">
+            <div class="profile-modal-top">
+                <div>
+                    <h3 style="margin:0;">🏦 Non-Custodial Session Vault</h3>
+                    <p class="modal-subtitle" style="margin:4px 0 0 0;">Deposit once, authorize a spending-capped browser key, and play instant zero-popup Bullet, Blitz &amp; Doubling Cube wagers.</p>
+                </div>
+                <button id="btn-close-vault-modal" class="btn-modal-close" title="Close">✕</button>
+            </div>
+
+            <div id="vault-v1-notice" class="vault-notice-banner hidden-element">
+                ⚠️ Connected escrow contract is V1. Deploy <code>LitChessEscrowV2.sol</code> and set <code>CONTRACT_ADDRESS</code> to activate the Session Vault, Doubling Cube &amp; EIP-712 Instant Wagering.
+            </div>
+
+            <div class="vault-balances-grid">
+                <div class="vault-stat-box">
+                    <small>Wallet Balance</small>
+                    <strong id="vault-wallet-bal">0.0000 zkLTC</strong>
+                </div>
+                <div class="vault-stat-box vault-stat-highlight">
+                    <small>Session Vault Balance</small>
+                    <strong id="vault-escrow-bal" style="color:#00e676;">0.0000 zkLTC</strong>
+                </div>
+            </div>
+
+            <div class="vault-io-grid">
+                <div class="vault-io-card">
+                    <label for="vault-deposit-input">Deposit zkLTC into Vault</label>
+                    <div class="vault-input-row">
+                        <input type="number" id="vault-deposit-input" value="0.1" step="0.01" min="0.001" max="50" placeholder="0.1">
+                        <button id="btn-vault-deposit" class="btn-cta-launch" style="width:auto; padding:8px 14px;">Deposit</button>
+                    </div>
+                </div>
+                <div class="vault-io-card">
+                    <label for="vault-withdraw-input">Withdraw zkLTC to Wallet</label>
+                    <div class="vault-input-row">
+                        <input type="number" id="vault-withdraw-input" value="0.05" step="0.01" min="0.001" max="50" placeholder="0.05">
+                        <button id="btn-vault-withdraw" class="btn-secondary" style="width:auto; padding:8px 14px;">Withdraw</button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="vault-session-section">
+                <div class="vault-session-head">
+                    <span>🔐 Zero-Popup Vault Session Key</span>
+                    <span id="vault-session-badge" class="vault-badge-inactive">Not Authorized</span>
+                </div>
+                <div id="vault-session-details" class="vault-session-meta">
+                    Authorize a 24-hour delegate key stored only in this browser tab's <code>sessionStorage</code> to sign instant vault matches, doubling cubes, and EIP-712 settlements without MetaMask popups.
+                </div>
+                <div class="vault-caps-grid">
+                    <div>
+                        <label for="vault-max-match-input">Max Per-Match Stake (zkLTC)</label>
+                        <input type="number" id="vault-max-match-input" value="0.1" step="0.01" min="0.001" max="5">
+                    </div>
+                    <div>
+                        <label for="vault-max-spend-input">Max 24h Session Cap (zkLTC)</label>
+                        <input type="number" id="vault-max-spend-input" value="0.5" step="0.05" min="0.01" max="20">
+                    </div>
+                </div>
+                <div class="vault-session-actions">
+                    <button id="btn-vault-authorize-session" class="btn-primary" style="flex:1;">⚡ Authorize 24h Session Key</button>
+                    <button id="btn-vault-revoke-session" class="btn-warning hidden-element" style="flex:0 0 auto;">Revoke Key</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- ====================== ON-CHAIN USERNAME MODAL ====================== -->
     <div id="username-modal" class="modal-backdrop hidden-element">
         <div class="modal-card">
@@ -127,12 +196,12 @@
 
             <label for="dc-time-control">Time Control:</label>
             <select id="dc-time-control">
-    <option value="bullet">⚡ Bullet (1+0)</option>
-    <option value="blitz" selected>🔥 Blitz (3+0)</option>
-    <option value="blitz3_2">🔥 Blitz (3+2)</option>
-    <option value="blitz5">🔥 Blitz (5+0)</option>
-    <option value="rapid">⏱️ Rapid (10+0)</option>
-</select>
+                <option value="bullet">⚡ Bullet (1+0)</option>
+                <option value="blitz" selected>🔥 Blitz (3+0)</option>
+                <option value="blitz3_2">🔥 Blitz (3+2)</option>
+                <option value="blitz5">🔥 Blitz (5+0)</option>
+                <option value="rapid">⏱️ Rapid (10+0)</option>
+            </select>
 
             <div class="payment-toggle-wrapper">
                 <span class="toggle-label" id="dc-free-label">Free Duel</span>
@@ -194,11 +263,13 @@
     <div id="home-view-container" class="hero">
         <div class="landing-top-bar">
             <div class="protocol-badge">
-                <span class="pulse-dot"></span> LITVM ZERO-TRUST ESCROW PROTOCOL
+                <span class="pulse-dot"></span> LITVM ZERO-TRUST ESCROW PROTOCOL V2
             </div>
-            <div class="landing-wallet-anchor" style="display:flex; align-items:center; gap:10px; position:relative;">
-                <!-- UPDATE YOUR LIVE GITBOOK DOCS URL BELOW -->
+            <div class="landing-wallet-anchor" style="display:flex; align-items:center; gap:10px; position:relative; flex-wrap:wrap; justify-content:flex-end;">
                 <a href="https://litchess.gitbook.io/litchess-docs" target="_blank" rel="noopener noreferrer" id="link-home-docs" class="btn-home-docs" title="Read LitChess Documentation">📖 Docs</a>
+                <button id="btn-open-vault-home" class="btn-vault-pill hidden-element" title="Manage Non-Custodial Session Vault">
+                    🏦 Vault: <span id="vault-bal-pill-home">0.00</span> zkLTC
+                </button>
                 <button id="btn-social-bell-home" class="btn-social-bell" title="Notifications &amp; Claimable Stakes">
                     🔔 <span id="social-bell-badge-home" class="notif-pill hidden-element">0</span>
                 </button>
@@ -208,7 +279,7 @@
         </div>
 
         <div class="hero-content">
-            <div class="hero-brand-pill">⚡ LITFORGE HACKATHON EDITION</div>
+            <div class="hero-brand-pill">⚡ ZERO-POPUP SESSION VAULT • EIP-712 SETTLEMENT</div>
             <h1>LITCHESS</h1>
             <p>Institutional-Grade • Wagered • Cryptographically Verified Chess Battles</p>
             
@@ -221,7 +292,7 @@
                 <button class="btn-launch mode-btn" data-mode="2p">
                     <span class="mode-icon">⚔️</span>
                     <strong>TWO PLAYERS</strong>
-                    <small>Wagered &amp; Free PvP</small>
+                    <small>Vault, Escrow &amp; Free PvP</small>
                 </button>
                 <button class="btn-launch mode-btn" data-mode="tourney">
                     <span class="mode-icon">🏆</span>
@@ -253,7 +324,6 @@
                 <div id="search-dropdown-home" class="search-autocomplete-dropdown hidden-element"></div>
             </div>
 
-            <!-- Legacy hidden fallback anchors preserved for safety -->
             <div id="search-result-display-home" class="hidden-element search-res-home">
                 <div class="search-user-meta">
                     <strong id="found-username-home"></strong>
@@ -265,7 +335,6 @@
                 </div>
             </div>
 
-            <!-- Live Matches Ticker on Homepage -->
             <div id="live-matches-ticker" class="live-ticker-box hidden-element">
                 <div class="ticker-header">🔴 LIVE ARENA BATTLES (CLICK TO SPECTATE)</div>
                 <div id="live-matches-list" class="ticker-items"></div>
@@ -273,8 +342,7 @@
         </div>
 
         <div class="homepage-footer">
-            <span class="left-foot">⚡ Powered by LitVM • Zero-Trust Oracle Settlement</span>
-            <!-- UPDATE YOUR LIVE TELEGRAM & X URLS BELOW -->
+            <span class="left-foot">⚡ Powered by LitVM • Zero-Trust EIP-712 Settlement</span>
             <div class="homepage-contact-links" aria-label="Contact Links">
                 <span class="contact-label">Contact:</span>
                 <a href="https://t.me/LitChesser" target="_blank" rel="noopener noreferrer" class="contact-link-pill contact-tg" title="Join LitChess on Telegram">
@@ -301,7 +369,6 @@
             </div>
             <hr style="margin-top:8px;">
 
-            <!-- Debounced Multi-Result Search -->
             <div class="arena-search-wrap">
                 <div class="search-box">
                     <input type="text" id="search-user-input" autocomplete="off" placeholder="Search player or 0x...">
@@ -310,7 +377,6 @@
                 <div id="search-dropdown-arena" class="search-autocomplete-dropdown hidden-element"></div>
             </div>
 
-            <!-- Legacy fallback hidden container -->
             <div id="search-result-display" class="hidden-element">
                 <div>
                     <div id="found-username"></div>
@@ -322,7 +388,6 @@
                 </div>
             </div>
 
-            <!-- Persistent Claimable Stakes & Refunds Notification Inbox -->
             <div id="arena-claims-wrapper" class="claims-notif-wrapper hidden-element">
                 <button id="btn-toggle-claims-drawer" class="claims-notif-bar" type="button" title="View &amp; Claim Pending zkLTC Stakes">
                     <span class="claims-bar-left">💰 Unclaimed Stakes</span>
@@ -334,7 +399,6 @@
                 <div id="arena-claims-drawer" class="claims-notif-drawer hidden-element"></div>
             </div>
 
-            <!-- Social Navigation Tabs -->
             <div class="social-tabs" role="tablist">
                 <button class="social-tab-btn active" data-tab="friends" title="Friends & Following">Friends</button>
                 <button class="social-tab-btn" data-tab="requests" title="Friend Requests">
@@ -347,14 +411,13 @@
                 <button class="social-tab-btn" data-tab="feed" title="Activity & Top Players">Feed</button>
             </div>
 
-            <!-- TAB 1: FRIENDS & FOLLOWING -->
             <div id="social-pane-friends" class="social-tab-pane">
                 <div class="social-subhead">
                     <span>Mutual Friends</span>
                     <small id="friends-online-count" class="muted-counter">0 online</small>
                 </div>
                 <div id="friends-list" class="social-scroll-list">
-                    <div class="social-empty-state">Connect wallet to sync your friends & live status.</div>
+                    <div class="social-empty-state">Connect wallet to sync your friends &amp; live status.</div>
                 </div>
 
                 <div class="social-subhead" style="margin-top:10px;">
@@ -362,11 +425,10 @@
                     <small id="following-count" class="muted-counter">0</small>
                 </div>
                 <div id="following-list" class="social-scroll-list social-scroll-compact">
-                    <div class="social-empty-state">Follow top players to track & spectate them.</div>
+                    <div class="social-empty-state">Follow top players to track &amp; spectate them.</div>
                 </div>
             </div>
 
-            <!-- TAB 2: REQUESTS & BLOCKED -->
             <div id="social-pane-requests" class="social-tab-pane hidden-element">
                 <div class="social-subhead"><span>Incoming Requests</span></div>
                 <div id="incoming-requests-list" class="social-scroll-list social-scroll-compact">
@@ -384,7 +446,6 @@
                 </div>
             </div>
 
-            <!-- TAB 3: DIRECT MESSAGES (INBOX + CHAT) -->
             <div id="social-pane-dms" class="social-tab-pane hidden-element">
                 <div id="dm-threads-view" class="dm-view-stack">
                     <div class="social-subhead"><span>Inbox Conversations</span></div>
@@ -410,7 +471,6 @@
                 </div>
             </div>
 
-            <!-- TAB 4: CLUBS / GUILDS -->
             <div id="social-pane-clubs" class="social-tab-pane hidden-element">
                 <div class="social-subhead">
                     <span>Clubs &amp; Guilds</span>
@@ -422,7 +482,6 @@
                 </div>
             </div>
 
-            <!-- TAB 5: LIVE ACTIVITY FEED & GLOBAL LEADERBOARD -->
             <div id="social-pane-feed" class="social-tab-pane hidden-element">
                 <div class="feed-subtabs">
                     <button id="feed-subtab-activity" class="feed-sub-btn active">⚡ Activity</button>
@@ -443,7 +502,6 @@
                 </div>
             </div>
 
-            <!-- Tournament Standings Box (Shown in Tourney Mode) -->
             <div id="tourney-standings-box" class="hidden-element" style="margin-top:10px;">
                 <h4>🏆 Arena Standings</h4>
                 <div id="tourney-leaderboard-list" class="tourney-leaderboard"></div>
@@ -455,13 +513,15 @@
         <!-- CENTER PANEL: Interactive Chess Arena -->
         <div class="panel board-panel">
             <div class="game-info-bar">
-                <div class="wallet-node-wrapper">
+                <div class="wallet-node-wrapper" style="flex-wrap:wrap;">
                     <span class="node-indicator"></span>
                     <span>Wallet: </span><span id="wallet-address">Not Connected</span>
                     <button id="btn-connect-wallet-arena" class="btn-wallet-sm">Connect</button>
+                    <button id="btn-open-vault-arena" class="btn-wallet-sm btn-vault-sm hidden-element" title="Open Session Vault">🏦 <span id="vault-bal-pill-arena">0.00</span></button>
                     <button id="btn-claim-payout" class="btn-wallet-sm hidden-element" style="background:#10b981; color:#04130b;">💰 Claim Payout</button>
                 </div>
-                <div style="display:flex; align-items:center; gap:10px;">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <span id="cube-multiplier-badge" class="cube-badge hidden-element" title="Active Doubling Cube Stakes">🎲 1x</span>
                     <span id="tx-status-badge" class="tx-badge hidden-element">⛓️ Settling...</span>
                     <span id="game-phase" class="game-state-ticker">Status: Idle</span>
                 </div>
@@ -477,7 +537,6 @@
                     <div class="eval-text-overlay" id="eval-text">0.0</div>
                 </div>
                 <div class="match-arena-wrapper">
-                    <!-- Opponent Bar -->
                     <div class="player-tag-bar opponent-metadata-identity">
                         <span class="player-avatar" id="opponent-avatar">🤖</span>
                         <div class="player-meta-stack">
@@ -494,12 +553,10 @@
                         <div id="opponent-clock" class="chess-clock">03:00</div>
                     </div>
 
-                    <!-- Chessboard Frame -->
                     <div class="chessboard-frame" id="board-frame-wrapper" title="Right-click to clear premoves">
                         <div id="myBoard" style="width:100%"></div>
                     </div>
 
-                    <!-- User Bar -->
                     <div class="player-tag-bar player-metadata-identity">
                         <span class="player-avatar">⚔️</span>
                         <div class="player-meta-stack">
@@ -526,6 +583,7 @@
 
             <div class="action-control-row" id="live-action-controls">
                 <button id="btn-abort" class="btn-danger" disabled>Abort Match</button>
+                <button id="btn-double-cube" class="btn-cube hidden-element" disabled title="Propose Doubling Cube Stake Escalation (2x)">🎲 Double (2x)</button>
                 <button id="btn-takeback" class="btn-takeback" disabled title="Request Takeback">↩️ Takeback</button>
                 <button id="btn-resign" class="btn-warning" disabled>Resign Game</button>
                 <button id="btn-draw" class="btn-draw" disabled>Offer Draw</button>
@@ -571,12 +629,12 @@
 
                 <label for="time-control-select">Time Control Format:</label>
                 <select id="time-control-select">
-    <option value="bullet">⚡ Bullet (1+0)</option>
-    <option value="blitz" selected>🔥 Blitz (3+0)</option>
-    <option value="blitz3_2">🔥 Blitz (3+2)</option>
-    <option value="blitz5">🔥 Blitz (5+0)</option>
-    <option value="rapid">⏱️ Rapid (10+0)</option>
-</select>
+                    <option value="bullet">⚡ Bullet (1+0)</option>
+                    <option value="blitz" selected>🔥 Blitz (3+0)</option>
+                    <option value="blitz3_2">🔥 Blitz (3+2)</option>
+                    <option value="blitz5">🔥 Blitz (5+0)</option>
+                    <option value="rapid">⏱️ Rapid (10+0)</option>
+                </select>
 
                 <div id="side-pref-container">
                     <label>Color Preference:</label>
@@ -588,6 +646,18 @@
                 </div>
 
                 <div id="staking-ui-container">
+                    <!-- Instant Session Vault Zero-Popup Mode Toggle (V2) -->
+                    <div id="vault-mode-box" class="vault-mode-box hidden-element">
+                        <label class="vault-check-label">
+                            <input type="checkbox" id="toggle-vault-mode" checked>
+                            <span>⚡ <strong>Instant Session Vault</strong> <small>(Zero Popups + 🎲 Doubling Cube)</small></span>
+                        </label>
+                        <label class="vault-check-label" style="margin-top:4px;">
+                            <input type="checkbox" id="toggle-elo-odds">
+                            <span>⚖️ <strong>Elo-Calibrated Odds</strong> <small>(Fair asymmetric stakes vs any rating)</small></span>
+                        </label>
+                    </div>
+
                     <label>Select Escrow Wager:</label>
                     <div class="staking-tiers">
                         <button class="tier-btn selected-tier" data-amount="0.01">0.01 zkLTC</button>
@@ -630,6 +700,15 @@
                 <p id="takeback-offer-text" style="margin:0 0 8px 0; font-weight:bold; color:#60a5fa; font-size:14px;">↩️ Opponent requested a takeback</p>
                 <button id="btn-accept-takeback" style="background:#2e7d32; color:white; padding:6px 16px; margin-right:8px;">Accept</button>
                 <button id="btn-decline-takeback" style="background:#b33939; color:white; padding:6px 16px;">Decline</button>
+            </div>
+
+            <div id="cube-offer-prompt" class="hidden-element">
+                <p id="cube-offer-title" style="margin:0 0 4px 0; font-weight:800; color:#fde047; font-size:14px;">🎲 Opponent offered the Doubling Cube (2x)!</p>
+                <p id="cube-offer-sub" style="margin:0 0 10px 0; font-size:11.5px; color:#cbd5e1;">Accept to double stakes from your Vault &amp; take cube ownership, or Drop to resign at 1x.</p>
+                <div style="display:flex; gap:8px;">
+                    <button id="btn-accept-cube" class="btn-cta-launch" style="flex:1; padding:7px 10px; font-size:12px;">🎲 Accept (2x)</button>
+                    <button id="btn-drop-cube" class="btn-warning" style="flex:1; padding:7px 10px; font-size:12px;">🏳️ Drop (Resign 1x)</button>
+                </div>
             </div>
 
             <h3 id="combat-chat-heading" style="margin-top:12px;">💬 Combat Comms</h3>
@@ -704,7 +783,7 @@
     </div>
 
     <footer class="branding-footer">
-        <span class="left-foot">⚡ Powered by LitVM • Litforge Hackathon</span>
+        <span class="left-foot">⚡ Powered by LitVM • Zero-Trust V2 Protocol</span>
         <span class="right-foot">🛠️ Built by militocrypto</span>
     </footer>
 

@@ -1,6 +1,19 @@
 /**
  * ============================================================================
- * LITCHESS INSTITUTIONAL ZERO-TRUST ORACLE & WEB SERVER (server.js)
+ * LITCHESS INSTITUTIONAL ZERO-TRUST ORACLE & WEB SERVER (server.js) — V3 BUILD
+ * ============================================================================
+ * Capabilities:
+ *  - Strict static asset allowlist & canonical path traversal protection
+ *  - HTTP security headers (CSP, X-Frame-Options, nosniff) & Slowloris timeouts
+ *  - Public read-only /api/config endpoint (syncs CONTRACT_ADDRESS & V2 flag)
+ *  - Expiring 24h delegated session keys & cryptographic wallet enforcement
+ *  - Non-Custodial Session Vault Instant Matchmaking (Zero-Popup EIP-712)
+ *  - Elo-Calibrated Asymmetric Odds matching (fair wagers across Elo gaps)
+ *  - Mid-Game Doubling Cube protocol (2x -> 4x -> 8x via dual EIP-712 sigs)
+ *  - Hybrid Zero-Trust EIP-712 Co-Signed Settlement (resolveMatchBySignedState)
+ *    with automatic 6-second Oracle fallback on disconnect/refusal
+ *  - Automatic V2 vs V1 escrow contract detection (100% backward-compatible)
+ *  - RPC-timeout-protected TransactionRelayer & Move-10 Prediction Pool lock
  * ============================================================================
  */
 
@@ -14,7 +27,6 @@ const fs = require('fs');
 const path = require('path');
 const { createSocialServer } = require('./social-server');
 
-// Built-in atomic JSON fallback adapter (guarantees storage is NEVER null)
 const localJsonStorageFallback = {
     async initStorage() {},
     async loadJSON(_key, filePath, fallback = null) {
@@ -29,7 +41,7 @@ const localJsonStorageFallback = {
         return fallback;
     },
     async saveJSON(_key, filePath, data) {
-        const tmp = filePath + '.tmp';
+        const tmp = `${filePath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
         await fs.promises.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
         await fs.promises.rename(tmp, filePath);
     }
@@ -49,7 +61,7 @@ try {
 }
 
 // =====================================================================
-// 0. BUILT-IN .ENV AUTO-LOADER (Handles .env and Windows .env.txt)
+// 0. BUILT-IN .ENV AUTO-LOADER
 // =====================================================================
 (function loadDotEnv() {
     const candidates = [path.join(__dirname, '.env'), path.join(__dirname, '.env.txt')];
@@ -78,43 +90,101 @@ try {
 })();
 
 // =====================================================================
-// 1. BLOCKCHAIN & ORACLE CONFIGURATION
+// 1. BLOCKCHAIN, EIP-712 & ORACLE CONFIGURATION
 // =====================================================================
 const RPC_URL = (process.env.RPC_URL || "https://rpc.testnet.liteforge.zeeve.net").trim();
 const CONTRACT_ADDRESS = ethers.getAddress((process.env.CONTRACT_ADDRESS || "0xb70B81A22cb63456c9f612B8F4d4082225F6afc4").trim());
 const USERNAME_REGISTRY_ADDRESS = ethers.getAddress((process.env.USERNAME_REGISTRY_ADDRESS || "0x7ff44d488B5e75adF4ba35B9fbAca68ce9BE92AE").trim());
 
 const provider = new ethers.JsonRpcProvider(RPC_URL);
+let activeChainId = parseInt(process.env.CHAIN_ID || '4441', 10);
+let isV2Contract = false;
 
 const SERVER_PRIVATE_KEY = process.env.SERVER_PRIVATE_KEY;
 if (!SERVER_PRIVATE_KEY) {
     console.error('FATAL: SERVER_PRIVATE_KEY is not set in .env or environment.');
-    console.error('Add it to .env (local) or the Render dashboard (production).');
     process.exit(1);
 }
 if (!/^0x[0-9a-fA-F]{64}$/.test(SERVER_PRIVATE_KEY)) {
-    console.error('FATAL: SERVER_PRIVATE_KEY is malformed.');
-    console.error('Expected: 0x followed by 64 hex chars. Got:', SERVER_PRIVATE_KEY.length, 'chars.');
+    console.error('FATAL: SERVER_PRIVATE_KEY is malformed. Expected 0x + 64 hex chars.');
     process.exit(1);
 }
 
 const serverWallet = new ethers.Wallet(SERVER_PRIVATE_KEY, provider);
 console.log('🔑 Oracle wallet loaded:', serverWallet.address);
 
+// Unified V1 + V2 Escrow ABI
 const CONTRACT_ABI = [
+    // V1 + V2 Shared Functions
     "function resolveMatch(bytes32 _matchId, address _winner) external",
     "function serverAbortMatch(bytes32 _matchId) external",
     "function resolveTournament(bytes32 _tourneyId, address _winner) external",
-    "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl)",
     "function tournaments(bytes32) external view returns (bytes32 tourneyId, uint256 entryFee, uint256 totalPot, address creator, bool isActive)",
-    "function tournamentParticipants(bytes32, address) external view returns (bool)"
+    "function tournamentParticipants(bytes32, address) external view returns (bool)",
+    // V1 matches() getter
+    "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl)",
+    // V2 Session Vault, Doubling Cube, EIP-712 Settlement & Prediction Pools
+    "function vaultBalances(address) external view returns (uint256)",
+    "function vaultSessions(address) external view returns (address delegate, uint256 maxPerMatchStake, uint256 maxSessionSpend, uint256 spentAmount, uint64 expiresAt, uint64 nonce, bool active)",
+    "function startVaultMatch((bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerWhite, uint256 wagerBlack, uint8 tc, uint64 deadline) p, bytes _sigWhite, bytes _sigBlack) external",
+    "function escalateDoublingCube((bytes32 matchId, uint8 newMultiplier, uint256 additionalWhite, uint256 additionalBlack, uint64 deadline) p, bytes _sigWhite, bytes _sigBlack) external",
+    "function resolveMatchBySignedState((bytes32 matchId, address winner, uint256 moveCount, bytes32 fenHash, uint8 cubeMultiplier) p, bytes _sigWhite, bytes _sigBlack) external",
+    "function lockPredictionPool(bytes32 _matchId) external",
+    "function predictionPools(bytes32) external view returns (uint256 totalWhite, uint256 totalBlack, uint256 totalDraw, bool locked, bool settled, uint8 winningOutcome)"
 ];
+const CONTRACT_V2_MATCH_ABI = [
+    "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerWhite, uint256 wagerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl, bool fundedFromVault, uint8 cubeMultiplier)"
+];
+
 const escrowContract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, serverWallet);
+const escrowV2Reader = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_V2_MATCH_ABI, provider);
 
 const USERNAME_REGISTRY_ABI = [
     "function getUsername(address _user) external view returns (string)"
 ];
 const usernameRegistry = new ethers.Contract(USERNAME_REGISTRY_ADDRESS, USERNAME_REGISTRY_ABI, provider);
+
+// Exact EIP-712 Type Definitions matching LitChessEscrowV2.sol
+function getEip712Domain() {
+    return {
+        name: "LitChessEscrowV2",
+        version: "2",
+        chainId: activeChainId,
+        verifyingContract: CONTRACT_ADDRESS
+    };
+}
+
+const VAULT_MATCH_TYPES = {
+    VaultMatchAgreement: [
+        { name: 'matchId', type: 'bytes32' },
+        { name: 'playerWhite', type: 'address' },
+        { name: 'playerBlack', type: 'address' },
+        { name: 'wagerWhite', type: 'uint256' },
+        { name: 'wagerBlack', type: 'uint256' },
+        { name: 'timeControl', type: 'uint8' },
+        { name: 'deadline', type: 'uint64' }
+    ]
+};
+
+const DOUBLING_CUBE_TYPES = {
+    DoublingCubeAgreement: [
+        { name: 'matchId', type: 'bytes32' },
+        { name: 'newMultiplier', type: 'uint8' },
+        { name: 'additionalWhite', type: 'uint256' },
+        { name: 'additionalBlack', type: 'uint256' },
+        { name: 'deadline', type: 'uint64' }
+    ]
+};
+
+const STATE_SETTLEMENT_TYPES = {
+    StateSettlement: [
+        { name: 'matchId', type: 'bytes32' },
+        { name: 'winner', type: 'address' },
+        { name: 'moveCount', type: 'uint256' },
+        { name: 'fenHash', type: 'bytes32' },
+        { name: 'cubeMultiplier', type: 'uint8' }
+    ]
+};
 
 const RESTRICTED_WORDS = ["fool", "idiot", "you're are crazy", "nonsense", "shit", "kill", "nigga", "cunt"];
 const GENERIC_NAMES = new Set(['', 'player', 'guest', 'opponent', 'white', 'black', 'you', 'anon', 'anonymous']);
@@ -122,13 +192,109 @@ const GENERIC_NAMES = new Set(['', 'player', 'guest', 'opponent', 'white', 'blac
 function ensureBytes32(id) {
     if (!id) return ethers.ZeroHash;
     let cleanId = id.toString().trim();
-    if (!cleanId.startsWith('0x')) {
-        cleanId = '0x' + cleanId;
-    }
-    if (cleanId.length > 66) {
-        cleanId = cleanId.slice(0, 66);
-    }
+    if (!cleanId.startsWith('0x')) cleanId = '0x' + cleanId;
+    if (cleanId.length > 66) cleanId = cleanId.slice(0, 66);
     return ethers.zeroPadValue(cleanId, 32);
+}
+
+function withTimeout(promise, ms, label = 'RPC call') {
+    let timer;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+function verifyDelegatedOrDirectSignature({ wallet, expectedActionMsg, signature, delegateAddress, delegateSignature, delegateExpiresAt }) {
+    const cleanWallet = String(wallet || '').toLowerCase();
+    if (!ethers.isAddress(cleanWallet) || !signature) return null;
+
+    if (delegateAddress && delegateSignature) {
+        const cleanDelegate = String(delegateAddress).toLowerCase();
+        if (!ethers.isAddress(cleanDelegate)) return null;
+
+        let expectedDelegateMsg;
+        if (delegateExpiresAt !== undefined && delegateExpiresAt !== null && delegateExpiresAt !== '') {
+            const expMs = Number(delegateExpiresAt);
+            if (!Number.isFinite(expMs) || Date.now() > expMs) {
+                return null;
+            }
+            expectedDelegateMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}_${expMs}`;
+        } else {
+            expectedDelegateMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}`;
+        }
+
+        const delegateSigner = ethers.verifyMessage(expectedDelegateMsg, delegateSignature).toLowerCase();
+        const actionSigner = ethers.verifyMessage(expectedActionMsg, signature).toLowerCase();
+        if (delegateSigner === cleanWallet && actionSigner === cleanDelegate) {
+            return cleanWallet;
+        }
+        return null;
+    }
+
+    const directSigner = ethers.verifyMessage(expectedActionMsg, signature).toLowerCase();
+    return directSigner === cleanWallet ? cleanWallet : null;
+}
+
+async function readMatchOnChain(cleanMatchId) {
+    if (isV2Contract) {
+        const m = await withTimeout(escrowV2Reader.matches(cleanMatchId), 10000, 'v2.matches()');
+        return {
+            playerWhite: (m.playerWhite || '').toLowerCase(),
+            playerBlack: (m.playerBlack || '').toLowerCase(),
+            wagerWhite: m.wagerWhite,
+            wagerBlack: m.wagerBlack,
+            wagerAmount: m.wagerAmount,
+            status: Number(m.status),
+            timeControl: Number(m.timeControl),
+            fundedFromVault: !!m.fundedFromVault,
+            cubeMultiplier: Number(m.cubeMultiplier || 1)
+        };
+    }
+    const m = await withTimeout(escrowContract.matches(cleanMatchId), 10000, 'v1.matches()');
+    return {
+        playerWhite: (m.playerWhite || '').toLowerCase(),
+        playerBlack: (m.playerBlack || '').toLowerCase(),
+        wagerWhite: m.wagerAmount,
+        wagerBlack: m.wagerAmount,
+        wagerAmount: m.wagerAmount,
+        status: Number(m.status),
+        timeControl: Number(m.timeControl),
+        fundedFromVault: false,
+        cubeMultiplier: 1
+    };
+}
+
+async function isAuthorizedVaultSigner(playerWallet, recoveredAddress) {
+    const cleanPlayer = String(playerWallet || '').toLowerCase();
+    const cleanRec = String(recoveredAddress || '').toLowerCase();
+    if (!cleanPlayer || !cleanRec) return false;
+    if (cleanRec === cleanPlayer) return true;
+    if (!isV2Contract) return false;
+    try {
+        const s = await withTimeout(escrowContract.vaultSessions(cleanPlayer), 8000, 'vaultSessions()');
+        const nowSec = Math.floor(Date.now() / 1000);
+        return Boolean(s.active) && String(s.delegate || '').toLowerCase() === cleanRec && Number(s.expiresAt) >= nowSec;
+    } catch (_) {
+        return false;
+    }
+}
+
+async function detectChainAndContractVersion() {
+    try {
+        const net = await withTimeout(provider.getNetwork(), 8000, 'getNetwork()');
+        if (net && net.chainId) activeChainId = Number(net.chainId);
+    } catch (e) {
+        console.warn('[CONFIG] Network chainId probe warning, defaulting to', activeChainId);
+    }
+    try {
+        await withTimeout(escrowContract.vaultBalances(serverWallet.address), 8000, 'vaultBalances()');
+        isV2Contract = true;
+        console.log('🏦 Detected LitChessEscrowV2 contract! Session Vault, Doubling Cube & EIP-712 Settlement ACTIVE.');
+    } catch (_) {
+        isV2Contract = false;
+        console.log('📜 Detected LitChessEscrow V1 contract. Deploy LitChessEscrowV2.sol to unlock Vault & Doubling Cube.');
+    }
 }
 
 // =====================================================================
@@ -172,10 +338,6 @@ function getChessGameEndReason(c) {
     return 'fifty_move_rule';
 }
 
-/**
- * FIDE Article 6.9: If a player flags on time, the opponent only wins if the opponent
- * has sufficient mating material (at least a Pawn, Rook, Queen, 2 Bishops, Bishop+Knight, or 3 Knights).
- */
 function hasSufficientMatingMaterial(chessInstance, color) {
     const b = chessInstance.board();
     let pawns = 0, rooks = 0, queens = 0, bishops = 0, knights = 0;
@@ -198,7 +360,7 @@ function hasSufficientMatingMaterial(chessInstance, color) {
 }
 
 console.log("=====================================================");
-console.log("🛡️  LITCHESS INSTITUTIONAL ZERO-TRUST ORACLE ACTIVE");
+console.log("🛡️  LITCHESS INSTITUTIONAL ZERO-TRUST ORACLE V3");
 console.log("🔑 Oracle Wallet    :", serverWallet.address);
 console.log("📜 Escrow Contract  :", CONTRACT_ADDRESS);
 console.log("🪪 Username Registry:", USERNAME_REGISTRY_ADDRESS);
@@ -206,7 +368,7 @@ console.log("🌐 RPC Endpoint     :", RPC_URL);
 console.log("=====================================================");
 
 // =====================================================================
-// 2. FAULT-TOLERANT PERSISTENT RATINGS & STATS ENGINE (PG / JSON)
+// 2. FAULT-TOLERANT PERSISTENT RATINGS & STATS ENGINE
 // =====================================================================
 const RATINGS_FILE = path.join(__dirname, 'ratings.json');
 let playerRatings = {};
@@ -214,8 +376,6 @@ let totalGamesPlayedCount = 24837;
 let saveChain = Promise.resolve();
 const usernameToAddress = new Map();
 
-// Unified storage wrapper that seamlessly works with any storage.js export shape
-// OR falls back to local atomic JSON files.
 async function initExternalStorage() {
     if (!externalStorage) return;
     const initFn = externalStorage.initStorage || externalStorage.init || externalStorage.initDb || externalStorage.connect;
@@ -249,7 +409,7 @@ async function storageSaveRatingsDoc(payload) {
     } catch (err) {
         console.warn('[RATINGS] Storage save failed, falling back to local file:', err.message);
     }
-    const tmp = RATINGS_FILE + '.tmp';
+    const tmp = `${RATINGS_FILE}.${crypto.randomBytes(4).toString('hex')}.tmp`;
     await fs.promises.writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8');
     await fs.promises.rename(tmp, RATINGS_FILE);
 }
@@ -346,15 +506,14 @@ function getRatingsObject(addr) {
 }
 
 // =====================================================================
-// TIME CONTROL CONFIGURATION (Standard Lichess / Chess.com Formats)
-// Default Blitz is 3+0 (zero surprise increment); 3+2 & 5+0 explicitly available
+// TIME CONTROL CONFIGURATION (All 5 V2 Formats)
 // =====================================================================
 const tcMap = {
-    bullet:   { time: 60,  inc: 0, name: 'bullet',   ratingBucket: 'bullet' },
-    blitz:    { time: 180, inc: 0, name: 'blitz',    ratingBucket: 'blitz'  },
-    blitz3_2: { time: 180, inc: 2, name: 'blitz3_2', ratingBucket: 'blitz'  },
-    blitz5:   { time: 300, inc: 0, name: 'blitz5',   ratingBucket: 'blitz'  },
-    rapid:    { time: 600, inc: 0, name: 'rapid',    ratingBucket: 'rapid'  }
+    bullet:   { time: 60,  inc: 0, idx: 0, name: 'bullet',   ratingBucket: 'bullet' },
+    blitz:    { time: 180, inc: 0, idx: 1, name: 'blitz',    ratingBucket: 'blitz'  },
+    rapid:    { time: 600, inc: 0, idx: 2, name: 'rapid',    ratingBucket: 'rapid'  },
+    blitz3_2: { time: 180, inc: 2, idx: 3, name: 'blitz3_2', ratingBucket: 'blitz'  },
+    blitz5:   { time: 300, inc: 0, idx: 4, name: 'blitz5',   ratingBucket: 'blitz'  }
 };
 
 function getTimeControlConfig(nameOrKey) {
@@ -391,7 +550,7 @@ async function fetchUsername(address) {
     const cleanAddr = String(address).toLowerCase();
     const rec = ensurePlayerRecord(cleanAddr);
     try {
-        const name = await usernameRegistry.getUsername(address);
+        const name = await withTimeout(usernameRegistry.getUsername(address), 5000, 'getUsername');
         if (name && name.trim().length > 0) {
             rec.username = name.trim();
             usernameToAddress.set(rec.username.toLowerCase(), cleanAddr);
@@ -407,7 +566,7 @@ async function resolveParticipantName(rawName, wallet, guestId, sessionId) {
         const onChain = await fetchUsername(wallet);
         if (onChain && !GENERIC_NAMES.has(onChain.toLowerCase())) return onChain;
     }
-    const cleaned = String(rawName || '').trim().slice(0, 24);
+    const cleaned = String(rawName || '').trim().replace(/[^\w\- ]/g, '').slice(0, 24);
     if (cleaned && !GENERIC_NAMES.has(cleaned.toLowerCase())) {
         return cleaned;
     }
@@ -424,12 +583,12 @@ function normalizeGuestId(rawGuestId, fallbackSessionId) {
 }
 
 // =====================================================================
-// 3. UNIFIED HTTP STATIC SERVER + WEBSOCKET SERVER (PORT 8080)
+// 3. HARDENED HTTP STATIC SERVER + /api/config + WEBSOCKET SERVER
 // =====================================================================
 const PORT = parseInt(process.env.PORT || '8080', 10);
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 if (ALLOWED_ORIGINS.length === 0) {
-    console.log('[SECURITY] ALLOWED_ORIGINS not set – accepting connections from any Origin (Dev Mode).');
+    console.log('[SECURITY] ALLOWED_ORIGINS not set – set ALLOWED_ORIGINS=https://your-domain.com in production.');
 }
 
 const MAX_CONN_PER_IP = 30;
@@ -437,12 +596,16 @@ const MAX_ROOMS = 2000;
 const MAX_QUEUE_PER_TC = 500;
 const MAX_LAG_COMP_MS = 300;
 const DEFAULT_LAG_COMP_MS = 80;
-const OPENING_ABORT_SECONDS = 42; // 42s per opening ply once both players have joined
+const OPENING_ABORT_SECONDS = 42;
+const UNJOINED_PAID_ABORT_SECONDS = 75;
+const COSIGN_SETTLEMENT_TIMEOUT_MS = 6500;
 
 const connsPerIp = new Map();
 const rooms = new Map();
 const tournaments = new Map();
 const freeQueues = { bullet: [], blitz: [], blitz3_2: [], blitz5: [], rapid: [] };
+const vaultQueues = { bullet: [], blitz: [], blitz3_2: [], blitz5: [], rapid: [] };
+const pendingVaultAgreements = new Map(); // matchId -> { ... }
 const clientMessageCounts = new Map();
 
 function evictCompletedRoomsIfNeeded() {
@@ -465,53 +628,121 @@ const MIME_TYPES = {
     '.jpeg': 'image/jpeg',
     '.svg': 'image/svg+xml',
     '.mp3': 'audio/mpeg',
-    '.wav': 'image/wav',
+    '.wav': 'audio/wav',
     '.ico': 'image/x-icon'
 };
 
-const httpServer = http.createServer((req, res) => {
-    const cleanUrl = (req.url || '/').split('?')[0];
+const PUBLIC_ROOT = path.resolve(__dirname, 'public');
+const ALLOWED_ROOT_FILES = new Set(['index.html', 'style.css', 'hero-bg.jpg', 'favicon.ico']);
+const ALLOWED_PUBLIC_EXTS = new Set(['.html', '.css', '.js', '.png', '.jpg', '.jpeg', '.svg', '.mp3', '.wav', '.ico']);
 
+const SECURITY_HEADERS = {
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Content-Security-Policy': [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline' blob: https://code.jquery.com https://cdnjs.cloudflare.com https://unpkg.com https://cdn.jsdelivr.net",
+        "worker-src 'self' blob:",
+        "style-src 'self' 'unsafe-inline' https://unpkg.com",
+        "img-src 'self' data: https://chessboardjs.com https://raw.githubusercontent.com",
+        "connect-src 'self' ws: wss: https://rpc.testnet.liteforge.zeeve.net https://*.zeeve.net https://arweave.net https://*.arweave.net",
+        "font-src 'self' data:",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "frame-ancestors 'none'"
+    ].join('; ')
+};
+
+function resolveSafeStaticFile(rawUrl) {
+    let decoded;
+    try {
+        decoded = decodeURIComponent((rawUrl || '/').split('?')[0]);
+    } catch (_) {
+        return null;
+    }
+    if (decoded.includes('\0')) return null;
+
+    const normalized = path.posix.normalize(decoded);
+    const relPath = normalized === '/' ? 'index.html' : normalized.replace(/^\/+/, '');
+    if (!relPath || relPath.startsWith('..')) return null;
+
+    if (ALLOWED_ROOT_FILES.has(relPath)) {
+        return path.resolve(__dirname, relPath);
+    }
+
+    const ext = path.extname(relPath).toLowerCase();
+    if (!ALLOWED_PUBLIC_EXTS.has(ext)) return null;
+
+    if (relPath.startsWith('public/')) {
+        const candidate = path.resolve(__dirname, relPath);
+        if (candidate.startsWith(PUBLIC_ROOT + path.sep)) return candidate;
+        return null;
+    }
+
+    const publicCandidate = path.resolve(PUBLIC_ROOT, relPath);
+    if (publicCandidate.startsWith(PUBLIC_ROOT + path.sep)) return publicCandidate;
+    return null;
+}
+
+const httpServer = http.createServer((req, res) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Method Not Allowed');
+        return;
+    }
+
+    const cleanUrl = (req.url || '/').split('?')[0];
     if (cleanUrl === '/health') {
-        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('ok');
         return;
     }
 
-    let safeRelPath = path.normalize(cleanUrl).replace(/^(\.\.[\/\\])+/, '');
-    if (safeRelPath === '/' || safeRelPath === '\\') {
-        safeRelPath = 'index.html';
-    } else {
-        safeRelPath = safeRelPath.replace(/^[\/\\]+/, '');
+    // Public read-only contract configuration sync for frontend
+    if (cleanUrl === '/api/config') {
+        res.writeHead(200, {
+            ...SECURITY_HEADERS,
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-cache'
+        });
+        res.end(JSON.stringify({
+            contractAddress: CONTRACT_ADDRESS,
+            usernameRegistryAddress: USERNAME_REGISTRY_ADDRESS,
+            chainId: activeChainId,
+            isV2Contract
+        }));
+        return;
     }
 
-    let filePath = path.join(__dirname, safeRelPath);
-
-    if (!fs.existsSync(filePath)) {
-        if (safeRelPath.startsWith('public' + path.sep) || safeRelPath.startsWith('public/')) {
-            const stripped = safeRelPath.replace(/^public[\/\\]/, '');
-            const rootCandidate = path.join(__dirname, stripped);
-            if (fs.existsSync(rootCandidate)) filePath = rootCandidate;
-        } else {
-            const publicCandidate = path.join(__dirname, 'public', safeRelPath);
-            if (fs.existsSync(publicCandidate)) filePath = publicCandidate;
-        }
+    const filePath = resolveSafeStaticFile(req.url);
+    if (!filePath) {
+        res.writeHead(403, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('403 Forbidden');
+        return;
     }
 
     fs.readFile(filePath, (err, content) => {
         if (err) {
-            res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
             res.end('404 Not Found');
             return;
         }
         const ext = path.extname(filePath).toLowerCase();
         res.writeHead(200, {
+            ...SECURITY_HEADERS,
             'Content-Type': MIME_TYPES[ext] || 'application/octet-stream',
             'Cache-Control': 'no-cache'
         });
-        res.end(content);
+        if (req.method === 'HEAD') res.end();
+        else res.end(content);
     });
 });
+
+httpServer.headersTimeout = 10000;
+httpServer.requestTimeout = 15000;
+httpServer.keepAliveTimeout = 65000;
 
 const server = new WebSocket.Server({
     server: httpServer,
@@ -567,7 +798,7 @@ function broadcastToSpectators(matchId, payload, excludeWs = null) {
 }
 
 // =====================================================================
-// AUTHORITATIVE MILLISECOND CLOCK ENGINE (ZERO DRIFT, SYMMETRICAL INC)
+// AUTHORITATIVE MILLISECOND CLOCK ENGINE
 // =====================================================================
 function getLiveClocksMs(room, now = Date.now()) {
     let whiteMs = room.whiteTimeMs ?? ((room.whiteTime ?? 180) * 1000);
@@ -631,15 +862,17 @@ function buildGameStateSnapshot(room) {
         whiteRatings: room.whiteWallet ? getRatingsObject(room.whiteWallet) : { bullet: 2000, blitz: 2000, rapid: 2000 },
         blackRatings: room.blackWallet ? getRatingsObject(room.blackWallet) : { bullet: 2000, blitz: 2000, rapid: 2000 },
         isPaidMode: room.isPaidMode,
+        fundedFromVault: !!room.fundedFromVault,
+        cubeMultiplier: room.cubeMultiplier || 1,
+        cubeOwner: room.cubeOwner || null,
+        wagerWhiteEth: room.wagerWhiteWei ? Number(ethers.formatEther(room.wagerWhiteWei)) : (room.wagerEth || 0),
+        wagerBlackEth: room.wagerBlackWei ? Number(ethers.formatEther(room.wagerBlackWei)) : (room.wagerEth || 0),
         timeControlName: room.timeControlName,
         gameEnded: room.gameEnded,
         spectatorCount: Math.max(0, room.clients.size - room.players.size)
     };
 }
 
-/**
- * Synchronizes opponent usernames, colors, wallets, and Elo ratings across both players in a room.
- */
 function syncRoomPlayerIdentities(room) {
     if (!room) return;
     for (const [, p] of room.players) {
@@ -676,6 +909,7 @@ function createRoomInstance(matchId, overrides = {}) {
         txPending: false,
         isPaidMode: false,
         isFreeMode: false,
+        fundedFromVault: false,
         onChainVerified: false,
         challengePendingOpponent: false,
         whiteWallet: null,
@@ -685,6 +919,14 @@ function createRoomInstance(matchId, overrides = {}) {
         whiteUsername: null,
         blackUsername: null,
         wagerEth: 0,
+        wagerWhiteWei: 0n,
+        wagerBlackWei: 0n,
+        cubeMultiplier: 1,
+        cubeOwner: null, // null | 'w' | 'b'
+        cubeOffer: null,
+        pendingCubeEscalation: null,
+        pendingSettlement: null,
+        predictionPoolLocked: false,
         whiteTime: initialSec,
         blackTime: initialSec,
         whiteTimeMs: initialSec * 1000,
@@ -717,6 +959,7 @@ const social = createSocialServer({
     RESTRICTED_WORDS,
     storage: externalStorage,
     registerMatchTcHint,
+    verifyDelegatedOrDirectSignature,
     createDirectFreeRoom: ({ whiteWallet, blackWallet, timeControl }) => {
         evictCompletedRoomsIfNeeded();
         const tcCfg = getTimeControlConfig(timeControl);
@@ -751,6 +994,10 @@ async function updateRatingsAfterGame(whiteWallet, blackWallet, winnerWallet, ro
     }
     const cleanWhite = whiteWallet.toLowerCase();
     const cleanBlack = blackWallet.toLowerCase();
+    if (cleanWhite === cleanBlack) {
+        await saveRatings();
+        return null;
+    }
     const format = ratingBucketForFormat(room.timeControlName);
 
     const recW = ensurePlayerRecord(cleanWhite);
@@ -806,6 +1053,7 @@ async function updateRatingsAfterGame(whiteWallet, blackWallet, winnerWallet, ro
 function recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet, reason, ratingDelta = null) {
     try {
         const snap = buildGameStateSnapshot(room);
+        const totalPotEth = (snap.wagerWhiteEth || 0) + (snap.wagerBlackEth || 0);
         social.recordMatchCompleted({
             matchId,
             whiteWallet: room.whiteWallet,
@@ -817,7 +1065,7 @@ function recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet, rea
             reason,
             timeControl: ratingBucketForFormat(room.timeControlName),
             isPaid: room.isPaidMode,
-            wagerEth: room.wagerEth || 0,
+            wagerEth: totalPotEth > 0 ? Number((totalPotEth / 2).toFixed(6)) : (room.wagerEth || 0),
             pgn: typeof room.chess.pgn === 'function' ? room.chess.pgn() : '',
             moveCount: room.chess.history().length,
             oldWhiteRating: ratingDelta ? ratingDelta.oldWhite : null,
@@ -831,7 +1079,7 @@ function recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet, rea
 }
 
 // =====================================================================
-// 5. SEQUENTIAL TRANSACTION RELAYER (RESOLVE + ABORT + TOURNEY)
+// 5. DEADLOCK-PROOF TRANSACTION RELAYER (V1 + V2 VAULT, CUBE & EIP-712)
 // =====================================================================
 class TransactionRelayer {
     constructor(wallet) {
@@ -839,6 +1087,21 @@ class TransactionRelayer {
         this.queue = [];
         this.isProcessing = false;
         this.localNonce = null;
+    }
+
+    enqueueStartVaultMatch(agreement) {
+        this.queue.push({ action: 'START_VAULT_MATCH', agreement });
+        this.processQueue();
+    }
+
+    enqueueEscalateCube(matchId, room, escalation) {
+        this.queue.push({ action: 'ESCALATE_CUBE', matchId, room, escalation });
+        this.processQueue();
+    }
+
+    enqueueSignedResolve(matchId, winnerWallet, room, winnerColor, reason, settlement) {
+        this.queue.push({ action: 'SIGNED_RESOLVE', matchId, winnerWallet, room, winnerColor, reason, settlement });
+        this.processQueue();
     }
 
     enqueueResolve(matchId, winnerWallet, room, winnerColor = null, reason = 'completed') {
@@ -856,119 +1119,333 @@ class TransactionRelayer {
         this.processQueue();
     }
 
+    enqueueLockPredictionPool(matchId) {
+        this.queue.push({ action: 'LOCK_POOL', matchId });
+        this.processQueue();
+    }
+
     async processQueue() {
         if (this.isProcessing || this.queue.length === 0) return;
         this.isProcessing = true;
 
-        const job = this.queue.shift();
-        const { action, matchId, winnerWallet, room, tourney, winnerColor, reason } = job;
-        const cleanMatchId = ensureBytes32(matchId);
-        const maxRetries = 3;
-        let attempt = 0;
+        try {
+            const job = this.queue.shift();
+            const { action, matchId, winnerWallet, room, tourney, winnerColor, reason, agreement, escalation, settlement } = job;
+            const cleanMatchId = ensureBytes32(matchId || (agreement && agreement.matchId));
+            const maxRetries = (action === 'LOCK_POOL' || action === 'START_VAULT_MATCH' || action === 'ESCALATE_CUBE') ? 2 : 3;
+            let attempt = 0;
 
-        while (attempt < maxRetries) {
-            try {
-                if (action !== 'TOURNEY_RESOLVE') {
-                    try {
-                        const mData = await escrowContract.matches(cleanMatchId);
-                        const statusNum = Number(mData.status);
-                        if (statusNum === 2 || statusNum === 3) {
-                            console.log(`[RELAYER] Match ${cleanMatchId} already settled/aborted on-chain (status=${statusNum}).`);
-                            if (action === 'ABORT') {
-                                broadcastToRoom(matchId, { type: 'MATCH_ABORTED' });
+            while (attempt < maxRetries) {
+                try {
+                    if (['RESOLVE', 'SIGNED_RESOLVE', 'ABORT'].includes(action)) {
+                        try {
+                            const mData = await readMatchOnChain(cleanMatchId);
+                            if (mData.status === 2 || mData.status === 3) {
+                                console.log(`[RELAYER] Match ${cleanMatchId} already settled/aborted on-chain (status=${mData.status}).`);
+                                if (action === 'ABORT') broadcastToRoom(matchId, { type: 'MATCH_ABORTED' });
+                                break;
                             }
-                            break;
-                        }
-                    } catch (_) {}
-                }
-
-                if (this.localNonce === null) {
-                    this.localNonce = await this.wallet.provider.getTransactionCount(this.wallet.address, 'pending');
-                }
-
-                let tx;
-                if (action === 'ABORT') {
-                    console.log(`[RELAYER] Submitting serverAbortMatch for ${cleanMatchId} (nonce ${this.localNonce})`);
-                    tx = await escrowContract.serverAbortMatch(cleanMatchId, {
-                        nonce: this.localNonce,
-                        gasLimit: 250000
-                    });
-                } else if (action === 'TOURNEY_RESOLVE') {
-                    console.log(`[RELAYER] Submitting resolveTournament for ${cleanMatchId} -> Winner: ${winnerWallet} (nonce ${this.localNonce})`);
-                    tx = await escrowContract.resolveTournament(cleanMatchId, winnerWallet, {
-                        nonce: this.localNonce,
-                        gasLimit: 300000
-                    });
-                } else {
-                    const targetWinner = winnerWallet || ethers.ZeroAddress;
-                    console.log(`[RELAYER] Submitting resolveMatch for ${cleanMatchId} -> Winner: ${targetWinner} (nonce ${this.localNonce})`);
-                    tx = await escrowContract.resolveMatch(cleanMatchId, targetWinner, {
-                        nonce: this.localNonce,
-                        gasLimit: 300000
-                    });
-                }
-
-                if (action !== 'TOURNEY_RESOLVE') {
-                    broadcastToRoom(matchId, {
-                        type: 'TX_SUBMITTED',
-                        action,
-                        txHash: tx.hash
-                    });
-                }
-
-                const receipt = await tx.wait();
-                this.localNonce++;
-                console.log(`[RELAYER] Confirmed (${action}): ${receipt.hash}`);
-
-                if (action === 'ABORT') {
-                    broadcastToRoom(matchId, {
-                        type: 'MATCH_ABORTED',
-                        txHash: receipt.hash
-                    });
-                } else if (action === 'TOURNEY_RESOLVE' && tourney) {
-                    tourney.players.forEach(p => {
-                        sendSafe(p.ws, {
-                            type: 'TX_SETTLED',
-                            txHash: receipt.hash,
-                            winnerWallet
-                        });
-                    });
-                } else {
-                    broadcastToRoom(matchId, {
-                        type: 'TX_SETTLED',
-                        txHash: receipt.hash,
-                        winnerWallet: winnerWallet || ethers.ZeroAddress
-                    });
-                    if (room && room.isPaidMode && room.whiteWallet && room.blackWallet) {
-                        const delta = await updateRatingsAfterGame(room.whiteWallet, room.blackWallet, winnerWallet || ethers.ZeroAddress, room);
-                        recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet || ethers.ZeroAddress, reason, delta);
+                        } catch (_) {}
                     }
-                }
-                break;
-            } catch (err) {
-                attempt++;
-                this.localNonce = null;
-                console.error(`[RELAYER] Attempt ${attempt}/${maxRetries} failed for ${action} (${cleanMatchId}):`, err.shortMessage || err.message);
-                if (attempt >= maxRetries) {
-                    if (room) {
-                        room.txPending = false;
+
+                    if (this.localNonce === null) {
+                        this.localNonce = await withTimeout(
+                            this.wallet.provider.getTransactionCount(this.wallet.address, 'pending'),
+                            12000,
+                            'getTransactionCount'
+                        );
+                    }
+
+                    let tx;
+                    if (action === 'START_VAULT_MATCH') {
+                        console.log(`[RELAYER] Submitting startVaultMatch ${cleanMatchId} (nonce ${this.localNonce})`);
+                        tx = await withTimeout(
+                            escrowContract.startVaultMatch(
+                                {
+                                    matchId: cleanMatchId,
+                                    playerWhite: ethers.getAddress(agreement.playerWhite),
+                                    playerBlack: ethers.getAddress(agreement.playerBlack),
+                                    wagerWhite: agreement.wagerWhiteWei,
+                                    wagerBlack: agreement.wagerBlackWei,
+                                    tc: agreement.tcIdx,
+                                    deadline: agreement.deadline
+                                },
+                                agreement.sigWhite,
+                                agreement.sigBlack,
+                                { nonce: this.localNonce, gasLimit: 420000 }
+                            ),
+                            22000,
+                            'startVaultMatch'
+                        );
+                    } else if (action === 'ESCALATE_CUBE') {
+                        console.log(`[RELAYER] Submitting escalateDoublingCube ${cleanMatchId} -> ${escalation.newMultiplier}x (nonce ${this.localNonce})`);
+                        tx = await withTimeout(
+                            escrowContract.escalateDoublingCube(
+                                {
+                                    matchId: cleanMatchId,
+                                    newMultiplier: escalation.newMultiplier,
+                                    additionalWhite: escalation.additionalWhiteWei,
+                                    additionalBlack: escalation.additionalBlackWei,
+                                    deadline: escalation.deadline
+                                },
+                                escalation.sigWhite,
+                                escalation.sigBlack,
+                                { nonce: this.localNonce, gasLimit: 320000 }
+                            ),
+                            22000,
+                            'escalateDoublingCube'
+                        );
+                    } else if (action === 'SIGNED_RESOLVE') {
+                        const targetWinner = winnerWallet || ethers.ZeroAddress;
+                        console.log(`[RELAYER] Submitting ZERO-TRUST resolveMatchBySignedState ${cleanMatchId} -> ${targetWinner} (nonce ${this.localNonce})`);
+                        tx = await withTimeout(
+                            escrowContract.resolveMatchBySignedState(
+                                {
+                                    matchId: cleanMatchId,
+                                    winner: targetWinner,
+                                    moveCount: settlement.moveCount,
+                                    fenHash: settlement.fenHash,
+                                    cubeMultiplier: settlement.cubeMultiplier
+                                },
+                                settlement.sigWhite,
+                                settlement.sigBlack,
+                                { nonce: this.localNonce, gasLimit: 360000 }
+                            ),
+                            22000,
+                            'resolveMatchBySignedState'
+                        );
+                    } else if (action === 'ABORT') {
+                        console.log(`[RELAYER] Submitting serverAbortMatch for ${cleanMatchId} (nonce ${this.localNonce})`);
+                        tx = await withTimeout(
+                            escrowContract.serverAbortMatch(cleanMatchId, {
+                                nonce: this.localNonce,
+                                gasLimit: 250000
+                            }),
+                            20000,
+                            'serverAbortMatch'
+                        );
+                    } else if (action === 'TOURNEY_RESOLVE') {
+                        console.log(`[RELAYER] Submitting resolveTournament for ${cleanMatchId} -> Winner: ${winnerWallet} (nonce ${this.localNonce})`);
+                        tx = await withTimeout(
+                            escrowContract.resolveTournament(cleanMatchId, winnerWallet, {
+                                nonce: this.localNonce,
+                                gasLimit: 300000
+                            }),
+                            20000,
+                            'resolveTournament'
+                        );
+                    } else if (action === 'LOCK_POOL') {
+                        tx = await withTimeout(
+                            escrowContract.lockPredictionPool(cleanMatchId, {
+                                nonce: this.localNonce,
+                                gasLimit: 120000
+                            }),
+                            15000,
+                            'lockPredictionPool'
+                        );
+                    } else {
+                        const targetWinner = winnerWallet || ethers.ZeroAddress;
+                        console.log(`[RELAYER] Submitting oracle resolveMatch for ${cleanMatchId} -> Winner: ${targetWinner} (nonce ${this.localNonce})`);
+                        tx = await withTimeout(
+                            escrowContract.resolveMatch(cleanMatchId, targetWinner, {
+                                nonce: this.localNonce,
+                                gasLimit: 300000
+                            }),
+                            20000,
+                            'resolveMatch'
+                        );
+                    }
+
+                    if (['RESOLVE', 'SIGNED_RESOLVE', 'ABORT', 'ESCALATE_CUBE'].includes(action)) {
                         broadcastToRoom(matchId, {
-                            type: 'ERROR',
-                            reason: `On-chain ${action.toLowerCase()} failed after ${maxRetries} retries.`
+                            type: 'TX_SUBMITTED',
+                            action,
+                            zeroTrust: action === 'SIGNED_RESOLVE',
+                            txHash: tx.hash
                         });
                     }
-                } else {
-                    await new Promise(r => setTimeout(r, 2000 * attempt));
+
+                    const receipt = await withTimeout(tx.wait(), 45000, 'tx.wait');
+                    this.localNonce++;
+                    console.log(`[RELAYER] Confirmed (${action}): ${receipt.hash}`);
+
+                    if (action === 'START_VAULT_MATCH') {
+                        onVaultMatchConfirmedOnChain(agreement, receipt.hash);
+                    } else if (action === 'ESCALATE_CUBE') {
+                        onDoublingCubeConfirmedOnChain(matchId, room, escalation, receipt.hash);
+                    } else if (action === 'ABORT') {
+                        broadcastToRoom(matchId, { type: 'MATCH_ABORTED', txHash: receipt.hash });
+                    } else if (action === 'TOURNEY_RESOLVE' && tourney) {
+                        tourney.players.forEach(p => {
+                            sendSafe(p.ws, { type: 'TX_SETTLED', txHash: receipt.hash, winnerWallet });
+                        });
+                    } else if (action === 'RESOLVE' || action === 'SIGNED_RESOLVE') {
+                        broadcastToRoom(matchId, {
+                            type: 'TX_SETTLED',
+                            zeroTrust: action === 'SIGNED_RESOLVE',
+                            txHash: receipt.hash,
+                            winnerWallet: winnerWallet || ethers.ZeroAddress
+                        });
+                        if (room && room.isPaidMode && room.whiteWallet && room.blackWallet) {
+                            const delta = await updateRatingsAfterGame(room.whiteWallet, room.blackWallet, winnerWallet || ethers.ZeroAddress, room);
+                            recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet || ethers.ZeroAddress, reason, delta);
+                        }
+                    }
+                    break;
+                } catch (err) {
+                    attempt++;
+                    this.localNonce = null;
+                    console.error(`[RELAYER] Attempt ${attempt}/${maxRetries} failed for ${action} (${cleanMatchId}):`, err.shortMessage || err.message);
+
+                    // If co-signed settlement fails on-chain (e.g. session expired mid-game), fall back seamlessly to oracle resolveMatch
+                    if (action === 'SIGNED_RESOLVE' && attempt >= maxRetries) {
+                        console.warn(`[RELAYER] Falling back from SIGNED_RESOLVE to oracle resolveMatch for ${cleanMatchId}`);
+                        this.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
+                        break;
+                    }
+
+                    if (attempt >= maxRetries) {
+                        if (action === 'START_VAULT_MATCH') {
+                            sendSafe(agreement.whiteWs, { type: 'ERROR', reason: 'Vault match lock failed on-chain. Re-queue or check vault cap/balance.' });
+                            sendSafe(agreement.blackWs, { type: 'ERROR', reason: 'Vault match lock failed on-chain. Re-queue or check vault cap/balance.' });
+                        } else if (action === 'ESCALATE_CUBE' && room) {
+                            room.pendingCubeEscalation = null;
+                            broadcastToRoom(matchId, { type: 'CUBE_CANCELLED', reason: 'On-chain vault cube lock failed (check vault balances/caps).' });
+                        } else if (room) {
+                            room.txPending = false;
+                            broadcastToRoom(matchId, {
+                                type: 'ERROR',
+                                reason: `On-chain ${action.toLowerCase()} failed after ${maxRetries} retries.`
+                            });
+                        }
+                    } else {
+                        await new Promise(r => setTimeout(r, 2000 * attempt));
+                    }
                 }
             }
+        } finally {
+            this.isProcessing = false;
+            if (this.queue.length > 0) {
+                setImmediate(() => this.processQueue());
+            }
         }
-
-        this.isProcessing = false;
-        this.processQueue();
     }
 }
 
 const relayer = new TransactionRelayer(serverWallet);
+
+// =====================================================================
+// 5B. INSTANT SESSION VAULT MATCHMAKING & DOUBLING CUBE COORDINATORS
+// =====================================================================
+function computeEloCalibratedWagers(baseWei, eloW, eloB, enableOdds, maxWWei, maxBWei) {
+    if (!enableOdds) {
+        return { wagerWhiteWei: baseWei, wagerBlackWei: baseWei };
+    }
+    const diff = eloW - eloB;
+    if (Math.abs(diff) < 40) {
+        return { wagerWhiteWei: baseWei, wagerBlackWei: baseWei };
+    }
+    // Expected win probability of White -> fair odds ratio = pW / (1 - pW)
+    const pW = 1 / (1 + Math.pow(10, -diff / 400));
+    const ratio = Math.max(0.25, Math.min(4.0, pW / Math.max(0.05, 1 - pW)));
+
+    let wagerWhiteWei;
+    let wagerBlackWei;
+    if (ratio >= 1) {
+        // White is favorite: Black risks baseWei, White risks baseWei * ratio
+        const scaledNum = BigInt(Math.round(ratio * 1000));
+        wagerBlackWei = baseWei;
+        wagerWhiteWei = (baseWei * scaledNum) / 1000n;
+    } else {
+        // Black is favorite: White risks baseWei, Black risks baseWei / ratio
+        const invNum = BigInt(Math.round((1 / ratio) * 1000));
+        wagerWhiteWei = baseWei;
+        wagerBlackWei = (baseWei * invNum) / 1000n;
+    }
+
+    // Clamp cleanly to both players' available vault balances & per-match caps
+    if (wagerWhiteWei > maxWWei || wagerBlackWei > maxBWei) {
+        return { wagerWhiteWei: baseWei, wagerBlackWei: baseWei };
+    }
+    return { wagerWhiteWei, wagerBlackWei };
+}
+
+function onVaultMatchConfirmedOnChain(agreement, txHash) {
+    evictCompletedRoomsIfNeeded();
+    const tcCfg = getTimeControlConfig(agreement.timeControl);
+    const matchId = agreement.matchId;
+
+    const room = createRoomInstance(matchId, {
+        isPaidMode: true,
+        isFreeMode: false,
+        fundedFromVault: true,
+        onChainVerified: true,
+        whiteWallet: agreement.playerWhite.toLowerCase(),
+        blackWallet: agreement.playerBlack.toLowerCase(),
+        whiteUsername: agreement.whiteUsername,
+        blackUsername: agreement.blackUsername,
+        wagerWhiteWei: agreement.wagerWhiteWei,
+        wagerBlackWei: agreement.wagerBlackWei,
+        wagerEth: Number(ethers.formatEther(agreement.wagerWhiteWei)),
+        cubeMultiplier: 1,
+        cubeOwner: null,
+        timeControlName: tcCfg.name,
+        whiteTime: tcCfg.time,
+        blackTime: tcCfg.time,
+        whiteTimeMs: tcCfg.time * 1000,
+        blackTimeMs: tcCfg.time * 1000,
+        inc: tcCfg.inc,
+        incMs: tcCfg.inc * 1000,
+        openingTimerStart: Date.now()
+    });
+
+    rooms.set(matchId, room);
+
+    const baseMsg = {
+        type: 'VAULT_MATCH_STARTED',
+        matchId,
+        txHash,
+        timeControl: tcCfg.name,
+        wagerWhiteEth: Number(ethers.formatEther(agreement.wagerWhiteWei)),
+        wagerBlackEth: Number(ethers.formatEther(agreement.wagerBlackWei)),
+        cubeMultiplier: 1
+    };
+
+    sendSafe(agreement.whiteWs, {
+        ...baseMsg,
+        color: 'w',
+        opponentWallet: agreement.playerBlack.toLowerCase(),
+        opponentName: agreement.blackUsername
+    });
+    sendSafe(agreement.blackWs, {
+        ...baseMsg,
+        color: 'b',
+        opponentWallet: agreement.playerWhite.toLowerCase(),
+        opponentName: agreement.whiteUsername
+    });
+
+    social.notifyPresenceChange(agreement.playerWhite);
+    social.notifyPresenceChange(agreement.playerBlack);
+}
+
+function onDoublingCubeConfirmedOnChain(matchId, room, escalation, txHash) {
+    if (!room || room.gameEnded) return;
+    room.cubeMultiplier = escalation.newMultiplier;
+    room.cubeOwner = escalation.acceptorColor;
+    room.wagerWhiteWei = (room.wagerWhiteWei || 0n) + escalation.additionalWhiteWei;
+    room.wagerBlackWei = (room.wagerBlackWei || 0n) + escalation.additionalBlackWei;
+    room.wagerEth = Number(ethers.formatEther(room.wagerWhiteWei));
+    room.pendingCubeEscalation = null;
+
+    broadcastToRoom(matchId, {
+        type: 'CUBE_ESCALATED',
+        cubeMultiplier: room.cubeMultiplier,
+        cubeOwner: room.cubeOwner,
+        wagerWhiteEth: Number(ethers.formatEther(room.wagerWhiteWei)),
+        wagerBlackEth: Number(ethers.formatEther(room.wagerBlackWei)),
+        txHash
+    });
+}
 
 // =====================================================================
 // 6. ON-CHAIN ROOM VERIFIER & 250ms AUTHORITATIVE CLOCK WATCHDOG
@@ -982,14 +1459,12 @@ async function verifyPaidRoomOnChain(room, matchId, maxAttempts = 5) {
     try {
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
             try {
-                const matchData = await escrowContract.matches(cleanMatchId);
-                const whiteWallet = (matchData.playerWhite || "").toLowerCase();
-                const blackWallet = (matchData.playerBlack || "").toLowerCase();
-                const chainTcIdx = Number(matchData.timeControl);
+                const matchData = await readMatchOnChain(cleanMatchId);
+                const whiteWallet = matchData.playerWhite;
+                const blackWallet = matchData.playerBlack;
+                const chainTcIdx = matchData.timeControl;
                 let tcConfig = getTimeControlFromIndex(chainTcIdx);
 
-                // If on-chain contract uses legacy 3-enum Blitz (1), preserve any explicit
-                // blitz sub-variant (blitz3_2 or blitz5) hinted by challenge/client before move 1.
                 const hintedTc = paidMatchTcHints.get(cleanMatchId.toLowerCase()) || room.requestedTimeControlName || room.timeControlName;
                 if (chainTcIdx === 1 && (hintedTc === 'blitz3_2' || hintedTc === 'blitz5')) {
                     tcConfig = getTimeControlConfig(hintedTc);
@@ -998,6 +1473,10 @@ async function verifyPaidRoomOnChain(room, matchId, maxAttempts = 5) {
                 if (matchData.wagerAmount) {
                     room.wagerEth = Number(ethers.formatEther(matchData.wagerAmount));
                 }
+                room.wagerWhiteWei = BigInt(matchData.wagerWhite || matchData.wagerAmount || 0);
+                room.wagerBlackWei = BigInt(matchData.wagerBlack || matchData.wagerAmount || 0);
+                room.fundedFromVault = !!matchData.fundedFromVault;
+                room.cubeMultiplier = Number(matchData.cubeMultiplier || 1);
 
                 if (room.chess.history().length === 0) {
                     room.whiteTime = tcConfig.time;
@@ -1010,7 +1489,6 @@ async function verifyPaidRoomOnChain(room, matchId, maxAttempts = 5) {
                 room.timeControlName = tcConfig.name;
                 room.isPaidMode = true;
 
-                // Case A: Both players are registered on-chain (Match is Active)
                 if (
                     whiteWallet &&
                     blackWallet &&
@@ -1022,7 +1500,11 @@ async function verifyPaidRoomOnChain(room, matchId, maxAttempts = 5) {
                     room.challengePendingOpponent = false;
                     room.onChainVerified = true;
 
-                    console.log(`[ORACLE] Room verified on-chain – White: ${room.whiteWallet} | Black: ${room.blackWallet} | Wager: ${room.wagerEth} zkLTC`);
+                    if (room.chess.history().length < 2 && !room.openingTimerStart) {
+                        room.openingTimerStart = Date.now();
+                    }
+
+                    console.log(`[ORACLE] Room verified on-chain – White: ${room.whiteWallet} | Black: ${room.blackWallet} | Vault: ${room.fundedFromVault}`);
 
                     for (const [, p] of room.players) {
                         if (p.authenticated && (p.wallet === whiteWallet || p.wallet === blackWallet)) {
@@ -1045,7 +1527,6 @@ async function verifyPaidRoomOnChain(room, matchId, maxAttempts = 5) {
                     return true;
                 }
 
-                // Case B: Challenge Link created on-chain by White, waiting for Black to accept
                 if (whiteWallet && whiteWallet !== ethers.ZeroAddress && blackWallet === ethers.ZeroAddress) {
                     room.whiteWallet = whiteWallet;
                     room.challengePendingOpponent = true;
@@ -1070,6 +1551,7 @@ function abortRoomAndRefund(room, matchId, reason = 'opening_timeout') {
     room.gameEnded = true;
     room.turnStartedAt = null;
     room.takebackOffer = null;
+    room.cubeOffer = null;
     console.log(`[ORACLE] Aborting match ${matchId} (reason: ${reason}, isPaidMode: ${room.isPaidMode})`);
 
     if (room.isPaidMode && !room.txPending) {
@@ -1088,6 +1570,7 @@ function finalizeGameEnd(room, matchId, winnerColor, reason) {
     room.gameEnded = true;
     room.turnStartedAt = null;
     room.takebackOffer = null;
+    room.cubeOffer = null;
 
     let winnerWallet = ethers.ZeroAddress;
     if (winnerColor === 'w') winnerWallet = room.whiteWallet || ethers.ZeroAddress;
@@ -1095,7 +1578,57 @@ function finalizeGameEnd(room, matchId, winnerColor, reason) {
 
     if (room.isPaidMode) {
         room.txPending = true;
-        relayer.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
+
+        // V2 Hybrid Zero-Trust EIP-712 Co-Signed Settlement:
+        // Request both players to co-sign StateSettlement silently via their Vault Session Keys;
+        // automatically fall back to oracle resolveMatch if both sigs do not arrive within 6.5s.
+        if (isV2Contract && room.whiteWallet && room.blackWallet) {
+            const cleanMatchId = ensureBytes32(matchId);
+            const moveCount = room.chess.history().length;
+            const fenHash = ethers.id(room.chess.fen());
+            const cubeMultiplier = room.cubeMultiplier || 1;
+            const checksumWinner = ethers.getAddress(winnerWallet);
+
+            const settlement = {
+                matchId: cleanMatchId,
+                winnerWallet: checksumWinner,
+                winnerColor,
+                reason,
+                moveCount,
+                fenHash,
+                cubeMultiplier,
+                sigWhite: null,
+                sigBlack: null,
+                submitted: false,
+                fallbackTimer: null
+            };
+            room.pendingSettlement = settlement;
+
+            const signPayload = {
+                type: 'SETTLEMENT_SIGN_REQUEST',
+                matchId,
+                domain: getEip712Domain(),
+                types: STATE_SETTLEMENT_TYPES,
+                value: {
+                    matchId: cleanMatchId,
+                    winner: checksumWinner,
+                    moveCount,
+                    fenHash,
+                    cubeMultiplier
+                }
+            };
+            broadcastToRoom(matchId, signPayload);
+
+            settlement.fallbackTimer = setTimeout(() => {
+                if (!settlement.submitted) {
+                    settlement.submitted = true;
+                    console.log(`[ZERO-TRUST] Co-sign timeout for ${cleanMatchId} — falling back to oracle resolveMatch.`);
+                    relayer.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
+                }
+            }, COSIGN_SETTLEMENT_TIMEOUT_MS);
+        } else {
+            relayer.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
+        }
     } else {
         updateRatingsAfterGame(room.whiteWallet, room.blackWallet, winnerWallet, room).then((delta) => {
             recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet, reason, delta);
@@ -1141,18 +1674,19 @@ function triggerFlagTimeout(room, matchId, flaggedColor) {
     finalizeGameEnd(room, matchId, winnerColor, reason);
 }
 
-// Fast 250ms watchdog: catches timeouts instantly without drifting clocks
+// Fast 250ms clock & opening-timeout watchdog
 setInterval(() => {
     const now = Date.now();
     rooms.forEach((room, matchId) => {
         if (room.gameEnded) return;
 
-        // Opening Move Watchdog: active once both players have joined until ply 2
         if (room.chess.history().length < 2) {
             if (room.openingTimerStart) {
+                const bothJoinedWs = room.players.size >= 2;
+                const limitSeconds = bothJoinedWs ? OPENING_ABORT_SECONDS : UNJOINED_PAID_ABORT_SECONDS;
                 const ageSeconds = (now - room.openingTimerStart) / 1000;
-                if (ageSeconds >= OPENING_ABORT_SECONDS && !room.txPending) {
-                    abortRoomAndRefund(room, matchId, 'opening_move_timeout');
+                if (ageSeconds >= limitSeconds && !room.txPending) {
+                    abortRoomAndRefund(room, matchId, bothJoinedWs ? 'opening_move_timeout' : 'opponent_never_joined');
                 }
             }
             return;
@@ -1160,7 +1694,6 @@ setInterval(() => {
 
         if (chessIsGameOver(room.chess)) return;
 
-        // Ensure turnStartedAt is initialized as soon as ply >= 2
         if (!room.turnStartedAt) {
             room.turnStartedAt = now;
         }
@@ -1176,7 +1709,6 @@ setInterval(() => {
             return;
         }
 
-        // Sync every 250ms when in time trouble (<10s), otherwise every 1000ms
         const lowTime = whiteMs < 10000 || blackMs < 10000;
         const syncInterval = lowTime ? 250 : 1000;
         if (now - (room.lastSyncBroadcastAt || 0) >= syncInterval) {
@@ -1217,6 +1749,18 @@ const heartbeatInterval = setInterval(() => {
 
     for (const tc of Object.keys(freeQueues)) {
         freeQueues[tc] = freeQueues[tc].filter(entry => entry.ws && entry.ws.readyState === WebSocket.OPEN);
+    }
+    for (const tc of Object.keys(vaultQueues)) {
+        vaultQueues[tc] = vaultQueues[tc].filter(entry => entry.ws && entry.ws.readyState === WebSocket.OPEN);
+    }
+
+    // Expire stale pending vault agreements (> 20s)
+    for (const [mId, ag] of pendingVaultAgreements.entries()) {
+        if (now - ag.createdAt > 20000) {
+            pendingVaultAgreements.delete(mId);
+            sendSafe(ag.whiteWs, { type: 'ERROR', reason: 'Vault match signing timed out. Re-queue to try again.' });
+            sendSafe(ag.blackWs, { type: 'ERROR', reason: 'Vault match signing timed out. Re-queue to try again.' });
+        }
     }
 
     rooms.forEach((room, matchId) => {
@@ -1396,7 +1940,6 @@ server.on('connection', (ws, req) => {
 
     let currentMatchId = null;
 
-    // Initialize social handshake nonce on every connection
     social.onConnect(ws);
 
     sendSafe(ws, {
@@ -1404,6 +1947,7 @@ server.on('connection', (ws, req) => {
         totalGames: totalGamesPlayedCount,
         activeGames: rooms.size,
         playersOnline: server.clients.size,
+        isV2Contract,
         tournaments: getTourneySummaryList()
     });
 
@@ -1418,16 +1962,11 @@ server.on('connection', (ws, req) => {
             const message = JSON.parse(raw);
             const { type } = message;
 
-            if (type === 'SOLO_RESULT') {
-                return;
-            }
+            if (type === 'SOLO_RESULT') return;
 
-            // Route all social, presence, DM, club & direct challenge messages to social-server.js
-            if (await social.handleMessage(ws, message)) {
-                return;
-            }
+            if (await social.handleMessage(ws, message)) return;
 
-            // ---------- TELEMETRY & LIVE MATCHES ----------
+            // ---------- TELEMETRY ----------
             if (type === 'GET_LOBBY_TELEMETRY') {
                 const liveMatches = [];
                 rooms.forEach((r, id) => {
@@ -1439,6 +1978,7 @@ server.on('connection', (ws, req) => {
                             black: snap.blackUsername,
                             timeControl: r.timeControlName,
                             isPaid: r.isPaidMode,
+                            cubeMultiplier: r.cubeMultiplier || 1,
                             moveCount: r.chess.history().length
                         });
                     }
@@ -1448,17 +1988,412 @@ server.on('connection', (ws, req) => {
                     totalGames: totalGamesPlayedCount,
                     activeGames: rooms.size,
                     playersOnline: server.clients.size,
+                    isV2Contract,
                     liveMatches: liveMatches.slice(0, 15),
                     tournaments: getTourneySummaryList()
                 });
                 return;
             }
 
-            // ---------- LEGACY SINGLE-RESULT PLAYER SEARCH ----------
+            // ---------- INSTANT ZERO-POPUP SESSION VAULT MATCHMAKING (V2) ----------
+            if (type === 'QUEUE_VAULT_MATCH') {
+                if (!isV2Contract) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Session Vault requires LitChessEscrowV2 deployment.' });
+                    return;
+                }
+                const wallet = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
+                if (!wallet || !ethers.isAddress(wallet)) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Authenticate your Web3 wallet session to use Instant Vault Matchmaking.' });
+                    return;
+                }
+
+                const tcCfg = getTimeControlConfig(message.timeControl);
+                const timeControl = tcCfg.name;
+                const sidePref = Number(message.sidePref ?? 2);
+                const asymmetricOdds = !!message.asymmetricOdds;
+                let stakeWei;
+                try {
+                    stakeWei = ethers.parseEther(String(message.stake || '0.01'));
+                } catch (_) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Invalid vault wager amount.' });
+                    return;
+                }
+                if (stakeWei <= 0n || stakeWei > ethers.parseEther('5')) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Vault wager must be between 0.001 and 5 zkLTC.' });
+                    return;
+                }
+
+                // Verify on-chain vault balance & active session key
+                let vaultBal = 0n;
+                let maxMatchCap = stakeWei;
+                try {
+                    const [bal, sess] = await Promise.all([
+                        withTimeout(escrowContract.vaultBalances(wallet), 8000, 'vaultBalances'),
+                        withTimeout(escrowContract.vaultSessions(wallet), 8000, 'vaultSessions')
+                    ]);
+                    vaultBal = BigInt(bal);
+                    const nowSec = Math.floor(Date.now() / 1000);
+                    if (vaultBal < stakeWei) {
+                        sendSafe(ws, { type: 'ERROR', reason: 'Insufficient Session Vault balance. Deposit zkLTC in the Vault first.' });
+                        return;
+                    }
+                    if (!sess.active || Number(sess.expiresAt) <= nowSec) {
+                        sendSafe(ws, { type: 'ERROR', reason: 'Authorize your 24h Vault Session Key inside the Vault modal first.' });
+                        return;
+                    }
+                    const remCap = BigInt(sess.maxSessionSpend) - BigInt(sess.spentAmount);
+                    if (BigInt(sess.maxPerMatchStake) < stakeWei || remCap < stakeWei) {
+                        sendSafe(ws, { type: 'ERROR', reason: 'Wager exceeds your Vault Session Key limit. Increase caps in Vault modal.' });
+                        return;
+                    }
+                    maxMatchCap = BigInt(sess.maxPerMatchStake) < remCap ? BigInt(sess.maxPerMatchStake) : remCap;
+                    if (vaultBal < maxMatchCap) maxMatchCap = vaultBal;
+                } catch (err) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Could not verify Session Vault on LitVM.' });
+                    return;
+                }
+
+                const username = await fetchUsername(wallet);
+                for (const tc of Object.keys(vaultQueues)) {
+                    vaultQueues[tc] = vaultQueues[tc].filter(e => e.ws !== ws && e.wallet !== wallet);
+                }
+
+                const queue = vaultQueues[timeControl];
+                if (queue.length >= MAX_QUEUE_PER_TC) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Vault queue full, try again shortly.' });
+                    return;
+                }
+
+                // Find compatible opponent (exact stake match; if both opted into asymmetricOdds, calibrate stakes!)
+                const oppIdx = queue.findIndex(e =>
+                    e.ws && e.ws.readyState === WebSocket.OPEN &&
+                    e.wallet !== wallet &&
+                    e.stakeWei === stakeWei &&
+                    e.asymmetricOdds === asymmetricOdds
+                );
+
+                if (oppIdx === -1) {
+                    queue.push({ ws, wallet, username, timeControl, sidePref, stakeWei, maxMatchCap, asymmetricOdds, queuedAt: Date.now() });
+                    sendSafe(ws, { type: 'QUEUED_VAULT_MATCH', timeControl, stake: ethers.formatEther(stakeWei), queueSize: queue.length });
+                    return;
+                }
+
+                const opp = queue.splice(oppIdx, 1)[0];
+                let p1Color = 'w';
+                if (opp.sidePref === 0 && sidePref !== 0) p1Color = 'w';
+                else if (opp.sidePref === 1 && sidePref !== 1) p1Color = 'b';
+                else if (sidePref === 0) p1Color = 'b';
+                else if (sidePref === 1) p1Color = 'w';
+                else p1Color = Math.random() < 0.5 ? 'w' : 'b';
+
+                const whiteEntry = p1Color === 'w' ? opp : { ws, wallet, username, maxMatchCap };
+                const blackEntry = p1Color === 'w' ? { ws, wallet, username, maxMatchCap } : opp;
+
+                const eloW = getRating(whiteEntry.wallet, tcCfg.ratingBucket);
+                const eloB = getRating(blackEntry.wallet, tcCfg.ratingBucket);
+                const { wagerWhiteWei, wagerBlackWei } = computeEloCalibratedWagers(
+                    stakeWei,
+                    eloW,
+                    eloB,
+                    asymmetricOdds,
+                    whiteEntry.maxMatchCap,
+                    blackEntry.maxMatchCap
+                );
+
+                const newMatchId = "0x" + crypto.randomBytes(32).toString('hex');
+                const deadline = Math.floor(Date.now() / 1000) + 120;
+                const agreement = {
+                    matchId: newMatchId,
+                    playerWhite: ethers.getAddress(whiteEntry.wallet),
+                    playerBlack: ethers.getAddress(blackEntry.wallet),
+                    whiteUsername: whiteEntry.username,
+                    blackUsername: blackEntry.username,
+                    whiteWs: whiteEntry.ws,
+                    blackWs: blackEntry.ws,
+                    wagerWhiteWei,
+                    wagerBlackWei,
+                    timeControl,
+                    tcIdx: tcCfg.idx,
+                    deadline,
+                    sigWhite: null,
+                    sigBlack: null,
+                    submitted: false,
+                    createdAt: Date.now()
+                };
+                pendingVaultAgreements.set(newMatchId, agreement);
+
+                const signReq = {
+                    type: 'VAULT_MATCH_SIGN_REQUEST',
+                    matchId: newMatchId,
+                    domain: getEip712Domain(),
+                    types: VAULT_MATCH_TYPES,
+                    value: {
+                        matchId: newMatchId,
+                        playerWhite: agreement.playerWhite,
+                        playerBlack: agreement.playerBlack,
+                        wagerWhite: wagerWhiteWei.toString(),
+                        wagerBlack: wagerBlackWei.toString(),
+                        timeControl: tcCfg.idx,
+                        deadline
+                    }
+                };
+                sendSafe(agreement.whiteWs, signReq);
+                sendSafe(agreement.blackWs, signReq);
+                return;
+            }
+
+            if (type === 'CANCEL_VAULT_QUEUE') {
+                for (const tc of Object.keys(vaultQueues)) {
+                    vaultQueues[tc] = vaultQueues[tc].filter(e => e.ws !== ws);
+                }
+                sendSafe(ws, { type: 'QUEUE_CANCELLED' });
+                return;
+            }
+
+            if (type === 'VAULT_MATCH_SIG') {
+                const ag = pendingVaultAgreements.get(message.matchId);
+                if (!ag || ag.submitted || !message.signature) return;
+                const wallet = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
+                if (!wallet) return;
+
+                try {
+                    const value = {
+                        matchId: ag.matchId,
+                        playerWhite: ag.playerWhite,
+                        playerBlack: ag.playerBlack,
+                        wagerWhite: ag.wagerWhiteWei,
+                        wagerBlack: ag.wagerBlackWei,
+                        timeControl: ag.tcIdx,
+                        deadline: ag.deadline
+                    };
+                    const recovered = ethers.verifyTypedData(getEip712Domain(), VAULT_MATCH_TYPES, value, message.signature).toLowerCase();
+
+                    if (wallet === ag.playerWhite.toLowerCase() && await isAuthorizedVaultSigner(ag.playerWhite, recovered)) {
+                        ag.sigWhite = message.signature;
+                    } else if (wallet === ag.playerBlack.toLowerCase() && await isAuthorizedVaultSigner(ag.playerBlack, recovered)) {
+                        ag.sigBlack = message.signature;
+                    } else {
+                        sendSafe(ws, { type: 'ERROR', reason: 'Invalid Vault Match EIP-712 signature.' });
+                        return;
+                    }
+
+                    if (ag.sigWhite && ag.sigBlack && !ag.submitted) {
+                        ag.submitted = true;
+                        pendingVaultAgreements.delete(ag.matchId);
+                        relayer.enqueueStartVaultMatch(ag);
+                    }
+                } catch (err) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Vault signature verification error.' });
+                }
+                return;
+            }
+
+            // ---------- MID-GAME DOUBLING CUBE PROTOCOL (V2) ----------
+            if (type === 'CUBE_OFFER') {
+                if (!currentMatchId || !isV2Contract) return;
+                const room = rooms.get(currentMatchId);
+                if (!room || room.gameEnded || !room.fundedFromVault || chessIsGameOver(room.chess)) return;
+                const player = room.players.get(ws.sessionId);
+                if (!player || !player.authenticated) return;
+
+                if (room.chess.history().length < 4) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Doubling Cube unlocks after Move 2.' });
+                    return;
+                }
+                if (room.chess.turn() !== player.color) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'You may only offer the Doubling Cube on your turn.' });
+                    return;
+                }
+                if (room.cubeOwner && room.cubeOwner !== player.color) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Opponent currently holds exclusive ownership of the Doubling Cube.' });
+                    return;
+                }
+                if ((room.cubeMultiplier || 1) >= 8) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Doubling Cube is already at maximum (8x).' });
+                    return;
+                }
+                if (room.cubeOffer || room.pendingCubeEscalation) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'A Doubling Cube proposal is already in progress.' });
+                    return;
+                }
+
+                const nextMult = (room.cubeMultiplier || 1) * 2;
+                const addW = room.wagerWhiteWei;
+                const addB = room.wagerBlackWei;
+
+                // Verify both players have enough Session Vault balance for the escalation
+                try {
+                    const [balW, balB] = await Promise.all([
+                        withTimeout(escrowContract.vaultBalances(room.whiteWallet), 8000, 'vaultBalances(W)'),
+                        withTimeout(escrowContract.vaultBalances(room.blackWallet), 8000, 'vaultBalances(B)')
+                    ]);
+                    if (BigInt(balW) < addW || BigInt(balB) < addB) {
+                        sendSafe(ws, { type: 'ERROR', reason: 'One or both players have insufficient Vault balance to double.' });
+                        return;
+                    }
+                } catch (_) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Could not verify vault balances for Doubling Cube.' });
+                    return;
+                }
+
+                room.cubeOffer = {
+                    fromSessionId: ws.sessionId,
+                    fromColor: player.color,
+                    fromName: player.username || 'Opponent',
+                    nextMultiplier: nextMult,
+                    additionalWhiteWei: addW,
+                    additionalBlackWei: addB,
+                    createdAt: Date.now()
+                };
+
+                broadcastToRoom(currentMatchId, {
+                    type: 'CUBE_OFFER',
+                    fromClientId: ws.sessionId,
+                    fromColor: player.color,
+                    fromName: room.cubeOffer.fromName,
+                    currentMultiplier: room.cubeMultiplier || 1,
+                    nextMultiplier: nextMult,
+                    newWhiteEth: Number(ethers.formatEther(addW * 2n)),
+                    newBlackEth: Number(ethers.formatEther(addB * 2n))
+                }, ws);
+
+                sendSafe(ws, { type: 'CUBE_OFFER_SENT', nextMultiplier: nextMult });
+                return;
+            }
+
+            if (type === 'CUBE_RESPONSE') {
+                if (!currentMatchId || !isV2Contract) return;
+                const room = rooms.get(currentMatchId);
+                if (!room || room.gameEnded || !room.cubeOffer) return;
+                const responder = room.players.get(ws.sessionId);
+                if (!responder || !responder.authenticated || responder.color === room.cubeOffer.fromColor) return;
+
+                const offer = room.cubeOffer;
+                room.cubeOffer = null;
+
+                if (!message.accepted) {
+                    // Dropping the cube immediately concedes at the CURRENT (pre-double) stake
+                    broadcastToRoom(currentMatchId, {
+                        type: 'CUBE_DROPPED',
+                        droppedByColor: responder.color,
+                        winnerColor: offer.fromColor
+                    });
+                    finalizeGameEnd(room, currentMatchId, offer.fromColor, 'cube_drop');
+                    return;
+                }
+
+                const cleanMatchId = ensureBytes32(currentMatchId);
+                const deadline = Math.floor(Date.now() / 1000) + 120;
+                const escalation = {
+                    matchId: cleanMatchId,
+                    newMultiplier: offer.nextMultiplier,
+                    additionalWhiteWei: offer.additionalWhiteWei,
+                    additionalBlackWei: offer.additionalBlackWei,
+                    acceptorColor: responder.color,
+                    deadline,
+                    sigWhite: null,
+                    sigBlack: null,
+                    submitted: false
+                };
+                room.pendingCubeEscalation = escalation;
+
+                broadcastToRoom(currentMatchId, {
+                    type: 'CUBE_SIGN_REQUEST',
+                    matchId: currentMatchId,
+                    domain: getEip712Domain(),
+                    types: DOUBLING_CUBE_TYPES,
+                    value: {
+                        matchId: cleanMatchId,
+                        newMultiplier: escalation.newMultiplier,
+                        additionalWhite: escalation.additionalWhiteWei.toString(),
+                        additionalBlack: escalation.additionalBlackWei.toString(),
+                        deadline
+                    }
+                });
+                return;
+            }
+
+            if (type === 'CUBE_SIG') {
+                if (!currentMatchId || !isV2Contract) return;
+                const room = rooms.get(currentMatchId);
+                if (!room || room.gameEnded || !room.pendingCubeEscalation || room.pendingCubeEscalation.submitted) return;
+                const player = room.players.get(ws.sessionId);
+                if (!player || !player.authenticated || !message.signature) return;
+
+                const esc = room.pendingCubeEscalation;
+                try {
+                    const value = {
+                        matchId: esc.matchId,
+                        newMultiplier: esc.newMultiplier,
+                        additionalWhite: esc.additionalWhiteWei,
+                        additionalBlack: esc.additionalBlackWei,
+                        deadline: esc.deadline
+                    };
+                    const recovered = ethers.verifyTypedData(getEip712Domain(), DOUBLING_CUBE_TYPES, value, message.signature).toLowerCase();
+                    if (player.color === 'w' && await isAuthorizedVaultSigner(room.whiteWallet, recovered)) {
+                        esc.sigWhite = message.signature;
+                    } else if (player.color === 'b' && await isAuthorizedVaultSigner(room.blackWallet, recovered)) {
+                        esc.sigBlack = message.signature;
+                    } else {
+                        sendSafe(ws, { type: 'ERROR', reason: 'Invalid Doubling Cube EIP-712 signature.' });
+                        return;
+                    }
+
+                    if (esc.sigWhite && esc.sigBlack && !esc.submitted) {
+                        esc.submitted = true;
+                        relayer.enqueueEscalateCube(currentMatchId, room, esc);
+                    }
+                } catch (_) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Doubling Cube signature verification error.' });
+                }
+                return;
+            }
+
+            // ---------- ZERO-TRUST EIP-712 CO-SIGNED SETTLEMENT ----------
+            if (type === 'SETTLEMENT_SIG') {
+                if (!currentMatchId || !isV2Contract) return;
+                const room = rooms.get(currentMatchId);
+                if (!room || !room.pendingSettlement || room.pendingSettlement.submitted) return;
+                const player = room.players.get(ws.sessionId);
+                if (!player || !player.authenticated || !message.signature) return;
+
+                const st = room.pendingSettlement;
+                try {
+                    const value = {
+                        matchId: st.matchId,
+                        winner: st.winnerWallet,
+                        moveCount: st.moveCount,
+                        fenHash: st.fenHash,
+                        cubeMultiplier: st.cubeMultiplier
+                    };
+                    const recovered = ethers.verifyTypedData(getEip712Domain(), STATE_SETTLEMENT_TYPES, value, message.signature).toLowerCase();
+
+                    if (player.color === 'w' && await isAuthorizedVaultSigner(room.whiteWallet, recovered)) {
+                        st.sigWhite = message.signature;
+                    } else if (player.color === 'b' && await isAuthorizedVaultSigner(room.blackWallet, recovered)) {
+                        st.sigBlack = message.signature;
+                    }
+
+                    if (st.sigWhite && st.sigBlack && !st.submitted) {
+                        st.submitted = true;
+                        if (st.fallbackTimer) clearTimeout(st.fallbackTimer);
+                        relayer.enqueueSignedResolve(
+                            currentMatchId,
+                            st.winnerWallet,
+                            room,
+                            st.winnerColor,
+                            st.reason,
+                            st
+                        );
+                    }
+                } catch (_) {}
+                return;
+            }
+
+            // ---------- LEGACY SINGLE-RESULT SEARCH ----------
             if (type === 'SEARCH_USER') {
                 const query = String(message.query || '').trim().toLowerCase();
                 if (!query) return;
-
                 let matchedAddr = null;
                 if (query.startsWith('0x') && query.length >= 10) {
                     matchedAddr = Object.keys(playerRatings).find(a => a.startsWith(query)) || (query.length === 42 ? query : null);
@@ -1466,73 +2401,46 @@ server.on('connection', (ws, req) => {
                     matchedAddr = usernameToAddress.get(query);
                 } else {
                     for (const [uname, addr] of usernameToAddress.entries()) {
-                        if (uname.includes(query)) {
-                            matchedAddr = addr;
-                            break;
-                        }
+                        if (uname.includes(query)) { matchedAddr = addr; break; }
                     }
                 }
-
-                let activeRoomId = null;
-                let isOnline = false;
-                rooms.forEach((r, rId) => {
-                    for (const [, p] of r.players) {
-                        if (
-                            (matchedAddr && p.wallet && p.wallet.toLowerCase() === matchedAddr) ||
-                            (p.username && p.username.toLowerCase().includes(query))
-                        ) {
-                            matchedAddr = matchedAddr || (p.wallet ? p.wallet.toLowerCase() : null);
-                            if (!r.gameEnded) activeRoomId = rId;
-                            if (p.ws && p.ws.readyState === WebSocket.OPEN) isOnline = true;
-                        }
-                    }
-                });
-
                 if (!matchedAddr) {
-                    sendSafe(ws, {
-                        type: 'SEARCH_USER_RESULT',
-                        query: message.query,
-                        found: false
-                    });
+                    sendSafe(ws, { type: 'SEARCH_USER_RESULT', query: message.query, found: false });
                     return;
                 }
-
                 const presence = social.computePresence(matchedAddr);
-                const ratings = getRatingsObject(matchedAddr);
-                const resolvedName = await fetchUsername(matchedAddr);
-
                 sendSafe(ws, {
                     type: 'SEARCH_USER_RESULT',
                     query: message.query,
                     found: true,
-                    username: resolvedName,
+                    username: await fetchUsername(matchedAddr),
                     wallet: matchedAddr,
-                    ratings,
-                    isOnline: isOnline || presence.status !== 'offline',
+                    ratings: getRatingsObject(matchedAddr),
+                    isOnline: presence.status !== 'offline',
                     presence,
-                    activeMatchId: activeRoomId || presence.activeMatchId
+                    activeMatchId: presence.activeMatchId
                 });
                 return;
             }
 
-            // ---------- TOURNAMENT ARENA (ZERO-TRUST DEPOSIT VERIFIED) ----------
+            // ---------- TOURNAMENT ARENA (CRYPTOGRAPHICALLY AUTHENTICATED) ----------
             if (type === 'CREATE_OR_JOIN_TOURNEY') {
-                const tourneyId = String(message.tourneyId || 'litforge-main-arena').trim().toLowerCase();
-                const rawWallet = String(message.wallet || '').toLowerCase();
+                const tourneyId = String(message.tourneyId || 'litforge-main-arena').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 48) || 'litforge-main-arena';
+                const requestedWallet = String(message.wallet || '').toLowerCase();
+                const authedWallet = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
                 const guestId = normalizeGuestId(message.guestId, ws.sessionId);
-                const participantKey = rawWallet || guestId;
 
                 let t = tournaments.get(tourneyId);
                 const wantPaid = t ? t.isPaid : !!message.isPaid;
 
                 if (wantPaid) {
-                    if (!ethers.isAddress(rawWallet)) {
-                        sendSafe(ws, { type: 'ERROR', reason: 'Valid Web3 wallet required for staked tournaments.' });
+                    if (!authedWallet || !ethers.isAddress(authedWallet) || (requestedWallet && requestedWallet !== authedWallet)) {
+                        sendSafe(ws, { type: 'ERROR', reason: 'Cryptographic wallet signature required for staked tournaments.' });
                         return;
                     }
                     try {
                         const tourneyBytes32 = ethers.id(tourneyId);
-                        const hasPaidEntry = await escrowContract.tournamentParticipants(tourneyBytes32, rawWallet);
+                        const hasPaidEntry = await withTimeout(escrowContract.tournamentParticipants(tourneyBytes32, authedWallet), 10000, 'tournamentParticipants');
                         if (!hasPaidEntry) {
                             sendSafe(ws, { type: 'ERROR', reason: 'On-chain tournament entry deposit not verified.' });
                             return;
@@ -1541,20 +2449,20 @@ server.on('connection', (ws, req) => {
                         sendSafe(ws, { type: 'ERROR', reason: 'Failed to verify tournament deposit on LitVM.' });
                         return;
                     }
+                } else if (requestedWallet && (!authedWallet || requestedWallet !== authedWallet)) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Authenticate your wallet session before joining with a wallet identity.' });
+                    return;
                 }
 
-                const username = await resolveParticipantName(
-                    message.username,
-                    ethers.isAddress(rawWallet) ? rawWallet : null,
-                    guestId,
-                    ws.sessionId
-                );
-
+                const verifiedWallet = authedWallet || null;
+                const participantKey = verifiedWallet || guestId;
+                const username = await resolveParticipantName(message.username, verifiedWallet, guestId, ws.sessionId);
                 const tcCfg = getTimeControlConfig(message.timeControl);
+
                 if (!t) {
                     t = {
                         id: tourneyId,
-                        name: message.name || `Arena #${tourneyId.slice(0, 8)}`,
+                        name: String(message.name || `Arena #${tourneyId.slice(0, 8)}`).slice(0, 36),
                         entryFee: message.entryFee || '0.01',
                         timeControl: tcCfg.name,
                         isPaid: wantPaid,
@@ -1567,9 +2475,7 @@ server.on('connection', (ws, req) => {
 
                 if (!t.players.has(participantKey)) {
                     t.players.set(participantKey, { ws, username, guestId, points: 0, wins: 0, games: 0, inMatch: false });
-                    if (ethers.isAddress(rawWallet)) {
-                        social.emitActivityEvent(rawWallet, 'tournament', `entered Tournament Arena "${t.name}"`);
-                    }
+                    if (verifiedWallet) social.emitActivityEvent(verifiedWallet, 'tournament', `entered Tournament Arena "${t.name}"`);
                 } else {
                     const existing = t.players.get(participantKey);
                     existing.ws = ws;
@@ -1586,17 +2492,18 @@ server.on('connection', (ws, req) => {
                 const tcCfg = getTimeControlConfig(message.timeControl);
                 const timeControl = tcCfg.name;
                 const sidePref = Number(message.sidePref ?? 2);
-                const wallet = (message.wallet && ethers.isAddress(message.wallet))
+                const requestedWallet = (message.wallet && ethers.isAddress(message.wallet))
                     ? String(message.wallet).toLowerCase()
+                    : null;
+                const wallet = (requestedWallet && ws.socialWallet && ws.socialWallet.toLowerCase() === requestedWallet)
+                    ? requestedWallet
                     : null;
                 const guestId = normalizeGuestId(message.guestId, ws.sessionId);
                 const username = await resolveParticipantName(message.username, wallet, guestId, ws.sessionId);
 
                 for (const tc of Object.keys(freeQueues)) {
                     freeQueues[tc] = freeQueues[tc].filter(e =>
-                        e.ws !== ws &&
-                        (!wallet || e.wallet !== wallet) &&
-                        (!guestId || e.guestId !== guestId)
+                        e.ws !== ws && (!wallet || e.wallet !== wallet) && (!guestId || e.guestId !== guestId)
                     );
                 }
 
@@ -1612,7 +2519,6 @@ server.on('connection', (ws, req) => {
                 if (queue.length >= 2) {
                     const p1 = queue.shift();
                     const p2 = queue.shift();
-
                     if (!p1.ws || p1.ws.readyState !== WebSocket.OPEN) {
                         if (p2.ws && p2.ws.readyState === WebSocket.OPEN) queue.unshift(p2);
                         return;
@@ -1623,7 +2529,6 @@ server.on('connection', (ws, req) => {
                     }
 
                     const newMatchId = "0x" + crypto.randomBytes(32).toString('hex');
-
                     let p1Color = 'w';
                     if (p1.sidePref === 0 && p2.sidePref !== 0) p1Color = 'w';
                     else if (p1.sidePref === 1 && p2.sidePref !== 1) p1Color = 'b';
@@ -1654,48 +2559,12 @@ server.on('connection', (ws, req) => {
 
                     room.clients.add(p1.ws);
                     room.clients.add(p2.ws);
-
-                    room.players.set(p1.ws.sessionId, {
-                        ws: p1.ws,
-                        color: p1Color,
-                        wallet: p1.wallet,
-                        guestId: p1.guestId,
-                        authenticated: true,
-                        fixedColor: true,
-                        username: p1.username
-                    });
-
-                    room.players.set(p2.ws.sessionId, {
-                        ws: p2.ws,
-                        color: p2Color,
-                        wallet: p2.wallet,
-                        guestId: p2.guestId,
-                        authenticated: true,
-                        fixedColor: true,
-                        username: p2.username
-                    });
-
+                    room.players.set(p1.ws.sessionId, { ws: p1.ws, color: p1Color, wallet: p1.wallet, guestId: p1.guestId, authenticated: true, fixedColor: true, username: p1.username });
+                    room.players.set(p2.ws.sessionId, { ws: p2.ws, color: p2Color, wallet: p2.wallet, guestId: p2.guestId, authenticated: true, fixedColor: true, username: p2.username });
                     rooms.set(newMatchId, room);
 
-                    sendSafe(p1.ws, {
-                        type: 'FREE_MATCH_FOUND',
-                        matchId: newMatchId,
-                        color: p1Color,
-                        sessionId: p1.ws.sessionId,
-                        timeControl,
-                        myName: p1.username,
-                        opponentName: p2.username
-                    });
-
-                    sendSafe(p2.ws, {
-                        type: 'FREE_MATCH_FOUND',
-                        matchId: newMatchId,
-                        color: p2Color,
-                        sessionId: p2.ws.sessionId,
-                        timeControl,
-                        myName: p2.username,
-                        opponentName: p1.username
-                    });
+                    sendSafe(p1.ws, { type: 'FREE_MATCH_FOUND', matchId: newMatchId, color: p1Color, sessionId: p1.ws.sessionId, timeControl, myName: p1.username, opponentName: p2.username });
+                    sendSafe(p2.ws, { type: 'FREE_MATCH_FOUND', matchId: newMatchId, color: p2Color, sessionId: p2.ws.sessionId, timeControl, myName: p2.username, opponentName: p1.username });
 
                     if (p1.wallet) social.notifyPresenceChange(p1.wallet);
                     if (p2.wallet) social.notifyPresenceChange(p2.wallet);
@@ -1711,7 +2580,7 @@ server.on('connection', (ws, req) => {
                 return;
             }
 
-            // ---------- JOIN OR SPECTATE A ROOM (ZERO-TRUST IN PAID MODE) ----------
+            // ---------- JOIN OR SPECTATE A ROOM ----------
             if (type === 'JOIN_ROOM') {
                 const {
                     matchId,
@@ -1724,10 +2593,14 @@ server.on('connection', (ws, req) => {
                     wallet: rawClientWallet,
                     guestId: rawGuestId
                 } = message;
-                if (!matchId) return;
+                if (!matchId || typeof matchId !== 'string' || matchId.length > 128) return;
                 currentMatchId = matchId;
-                const clientWallet = (rawClientWallet && ethers.isAddress(rawClientWallet))
+
+                const requestedWallet = (rawClientWallet && ethers.isAddress(rawClientWallet))
                     ? String(rawClientWallet).toLowerCase()
+                    : null;
+                const verifiedFreeWallet = (requestedWallet && ws.socialWallet && ws.socialWallet.toLowerCase() === requestedWallet)
+                    ? requestedWallet
                     : null;
                 const clientGuestId = normalizeGuestId(rawGuestId, ws.sessionId);
 
@@ -1781,7 +2654,7 @@ server.on('connection', (ws, req) => {
 
                 if (spectate) {
                     room.spectators.add(ws.sessionId);
-                    ws._spectatorName = await resolveParticipantName(clientUsername, clientWallet, clientGuestId, ws.sessionId);
+                    ws._spectatorName = await resolveParticipantName(clientUsername, verifiedFreeWallet, clientGuestId, ws.sessionId);
                     sendSafe(ws, { type: 'SPECTATOR_MODE', matchId, sessionId: ws.sessionId });
                     sendSafe(ws, buildGameStateSnapshot(room));
                     return;
@@ -1790,9 +2663,6 @@ server.on('connection', (ws, req) => {
                 const nonce = crypto.randomBytes(16).toString('hex');
                 room.nonces.set(ws.sessionId, nonce);
 
-                // =========================================================
-                // PAID MODE: Strict Zero-Trust Challenge
-                // =========================================================
                 if (room.isPaidMode) {
                     await verifyPaidRoomOnChain(room, matchId, 4);
 
@@ -1800,20 +2670,20 @@ server.on('connection', (ws, req) => {
                         room.onChainVerified &&
                         room.whiteWallet &&
                         room.blackWallet &&
-                        clientWallet &&
-                        clientWallet !== room.whiteWallet &&
-                        clientWallet !== room.blackWallet
+                        requestedWallet &&
+                        requestedWallet !== room.whiteWallet &&
+                        requestedWallet !== room.blackWallet
                     ) {
                         room.spectators.add(ws.sessionId);
-                        ws._spectatorName = await resolveParticipantName(clientUsername, clientWallet, clientGuestId, ws.sessionId);
+                        ws._spectatorName = await resolveParticipantName(clientUsername, verifiedFreeWallet, clientGuestId, ws.sessionId);
                         sendSafe(ws, { type: 'SPECTATOR_MODE', matchId, sessionId: ws.sessionId });
                         sendSafe(ws, buildGameStateSnapshot(room));
                         return;
                     }
 
                     let expectedColor = color || 'w';
-                    if (clientWallet && room.whiteWallet) {
-                        expectedColor = (clientWallet === room.whiteWallet) ? 'w' : 'b';
+                    if (requestedWallet && room.whiteWallet) {
+                        expectedColor = (requestedWallet === room.whiteWallet) ? 'w' : 'b';
                     }
 
                     sendSafe(ws, {
@@ -1822,6 +2692,7 @@ server.on('connection', (ws, req) => {
                         sessionId: ws.sessionId,
                         color: expectedColor,
                         isPaidMode: true,
+                        fundedFromVault: !!room.fundedFromVault,
                         authenticated: false
                     });
 
@@ -1829,23 +2700,15 @@ server.on('connection', (ws, req) => {
                     return;
                 }
 
-                // =========================================================
-                // FREE MODE: Reliable Session Reclaim (Wallet + GuestId)
-                // =========================================================
-                const resolvedName = await resolveParticipantName(clientUsername, clientWallet, clientGuestId, ws.sessionId);
+                const resolvedName = await resolveParticipantName(clientUsername, verifiedFreeWallet, clientGuestId, ws.sessionId);
                 let existingPlayer = room.players.get(ws.sessionId);
 
                 if (!existingPlayer) {
                     for (const [sid, p] of [...room.players.entries()]) {
-                        const sameWallet = clientWallet && p.wallet && p.wallet.toLowerCase() === clientWallet;
+                        const sameWallet = verifiedFreeWallet && p.wallet && p.wallet.toLowerCase() === verifiedFreeWallet;
                         const sameGuest = clientGuestId && p.guestId && p.guestId === clientGuestId;
-                        const deadSocketSameColor = (!p.ws || p.ws.readyState !== WebSocket.OPEN) && (!color || p.color === color);
-
-                        if (sameWallet || sameGuest || deadSocketSameColor) {
-                            if (p.disconnectTimer) {
-                                clearTimeout(p.disconnectTimer);
-                                p.disconnectTimer = null;
-                            }
+                        if (sameWallet || sameGuest) {
+                            if (p.disconnectTimer) { clearTimeout(p.disconnectTimer); p.disconnectTimer = null; }
                             if (p.ws && p.ws !== ws) {
                                 room.clients.delete(p.ws);
                                 try { p.ws.terminate(); } catch (_) {}
@@ -1853,7 +2716,7 @@ server.on('connection', (ws, req) => {
                             existingPlayer = {
                                 ...p,
                                 ws,
-                                wallet: clientWallet || p.wallet,
+                                wallet: verifiedFreeWallet || p.wallet,
                                 guestId: clientGuestId || p.guestId,
                                 username: (p.username && !GENERIC_NAMES.has(p.username.toLowerCase())) ? p.username : resolvedName
                             };
@@ -1861,20 +2724,8 @@ server.on('connection', (ws, req) => {
                             room.players.set(ws.sessionId, existingPlayer);
                             room.spectators.delete(ws.sessionId);
                             if (room.drawOfferFrom === sid) room.drawOfferFrom = ws.sessionId;
-                            if (room.takebackOffer && room.takebackOffer.fromSessionId === sid) {
-                                room.takebackOffer.fromSessionId = ws.sessionId;
-                            }
+                            if (room.takebackOffer && room.takebackOffer.fromSessionId === sid) room.takebackOffer.fromSessionId = ws.sessionId;
                             broadcastToRoom(matchId, { type: 'OPPONENT_RECONNECTED' }, ws);
-                            break;
-                        }
-                    }
-                }
-
-                if (!existingPlayer && room.players.size >= 2) {
-                    for (const [sid, p] of [...room.players.entries()]) {
-                        if (!p.ws || p.ws.readyState !== WebSocket.OPEN) {
-                            if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
-                            room.players.delete(sid);
                             break;
                         }
                     }
@@ -1891,8 +2742,8 @@ server.on('connection', (ws, req) => {
                 if (!existingPlayer) {
                     const takenColors = [...room.players.values()].map(p => p.color);
                     let assignedColor = color;
-                    if (clientWallet && room.whiteWallet && clientWallet === room.whiteWallet) assignedColor = 'w';
-                    else if (clientWallet && room.blackWallet && clientWallet === room.blackWallet) assignedColor = 'b';
+                    if (verifiedFreeWallet && room.whiteWallet && verifiedFreeWallet === room.whiteWallet) assignedColor = 'w';
+                    else if (verifiedFreeWallet && room.blackWallet && verifiedFreeWallet === room.blackWallet) assignedColor = 'b';
                     else if (clientGuestId && room.whiteGuestId && clientGuestId === room.whiteGuestId) assignedColor = 'w';
                     else if (clientGuestId && room.blackGuestId && clientGuestId === room.blackGuestId) assignedColor = 'b';
 
@@ -1902,7 +2753,7 @@ server.on('connection', (ws, req) => {
                     room.players.set(ws.sessionId, {
                         ws,
                         color: assignedColor,
-                        wallet: clientWallet,
+                        wallet: verifiedFreeWallet,
                         guestId: clientGuestId,
                         authenticated: true,
                         username: resolvedName,
@@ -1910,15 +2761,12 @@ server.on('connection', (ws, req) => {
                     });
                 } else {
                     existingPlayer.ws = ws;
-                    if (clientWallet) existingPlayer.wallet = clientWallet;
+                    if (verifiedFreeWallet) existingPlayer.wallet = verifiedFreeWallet;
                     if (clientGuestId) existingPlayer.guestId = clientGuestId;
                     if (!existingPlayer.username || GENERIC_NAMES.has(existingPlayer.username.toLowerCase())) {
                         existingPlayer.username = resolvedName;
                     }
-                    if (existingPlayer.disconnectTimer) {
-                        clearTimeout(existingPlayer.disconnectTimer);
-                        existingPlayer.disconnectTimer = null;
-                    }
+                    if (existingPlayer.disconnectTimer) { clearTimeout(existingPlayer.disconnectTimer); existingPlayer.disconnectTimer = null; }
                 }
 
                 const myPlayer = room.players.get(ws.sessionId);
@@ -1956,7 +2804,7 @@ server.on('connection', (ws, req) => {
                 return;
             }
 
-            // ---------- WALLET AUTHENTICATION (DIRECT OR DELEGATED SESSION KEY) ----------
+            // ---------- WALLET AUTHENTICATION ----------
             if (type === 'SET_WALLET') {
                 if (!currentMatchId || !message.wallet || !message.signature) {
                     sendSafe(ws, { type: 'ERROR', reason: 'Missing authentication parameters.' });
@@ -1974,26 +2822,17 @@ server.on('connection', (ws, req) => {
 
                     const cleanWallet = String(message.wallet).toLowerCase();
                     const expectedRoomMsg = `LITCHESS_AUTH_${cleanWallet}_${storedNonce}`;
-                    let recovered = null;
-
-                    if (message.delegateAddress && message.delegateSignature) {
-                        const cleanDelegate = String(message.delegateAddress).toLowerCase();
-                        const expectedDelegateMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}`;
-                        const delegateSigner = ethers.verifyMessage(expectedDelegateMsg, message.delegateSignature).toLowerCase();
-                        const nonceSigner = ethers.verifyMessage(expectedRoomMsg, message.signature).toLowerCase();
-
-                        if (delegateSigner === cleanWallet && nonceSigner === cleanDelegate) {
-                            recovered = cleanWallet;
-                        }
-                    } else {
-                        const directSigner = ethers.verifyMessage(expectedRoomMsg, message.signature).toLowerCase();
-                        if (directSigner === cleanWallet) {
-                            recovered = cleanWallet;
-                        }
-                    }
+                    const recovered = verifyDelegatedOrDirectSignature({
+                        wallet: cleanWallet,
+                        expectedActionMsg: expectedRoomMsg,
+                        signature: message.signature,
+                        delegateAddress: message.delegateAddress,
+                        delegateSignature: message.delegateSignature,
+                        delegateExpiresAt: message.delegateExpiresAt
+                    });
 
                     if (recovered !== cleanWallet) {
-                        sendSafe(ws, { type: 'ERROR', reason: 'Invalid cryptographic signature.' });
+                        sendSafe(ws, { type: 'ERROR', reason: 'Invalid or expired cryptographic signature.' });
                         return;
                     }
 
@@ -2049,27 +2888,17 @@ server.on('connection', (ws, req) => {
 
                     for (const [sid, oldPlayer] of [...room.players.entries()]) {
                         if (sid !== ws.sessionId && (oldPlayer.wallet === recovered || (authoritativeColor && oldPlayer.color === authoritativeColor))) {
-                            if (oldPlayer.disconnectTimer) {
-                                clearTimeout(oldPlayer.disconnectTimer);
-                                oldPlayer.disconnectTimer = null;
-                            }
+                            if (oldPlayer.disconnectTimer) { clearTimeout(oldPlayer.disconnectTimer); oldPlayer.disconnectTimer = null; }
                             if (oldPlayer.ws && oldPlayer.ws !== ws) {
                                 room.clients.delete(oldPlayer.ws);
                                 try { oldPlayer.ws.terminate(); } catch (_) {}
                             }
-                            player = {
-                                ...oldPlayer,
-                                ws,
-                                wallet: recovered,
-                                authenticated: true
-                            };
+                            player = { ...oldPlayer, ws, wallet: recovered, authenticated: true };
                             room.players.delete(sid);
                             room.players.set(ws.sessionId, player);
                             room.spectators.delete(ws.sessionId);
                             if (room.drawOfferFrom === sid) room.drawOfferFrom = ws.sessionId;
-                            if (room.takebackOffer && room.takebackOffer.fromSessionId === sid) {
-                                room.takebackOffer.fromSessionId = ws.sessionId;
-                            }
+                            if (room.takebackOffer && room.takebackOffer.fromSessionId === sid) room.takebackOffer.fromSessionId = ws.sessionId;
                             wasReconnect = true;
                         }
                     }
@@ -2096,9 +2925,7 @@ server.on('connection', (ws, req) => {
                             player.fixedColor = true;
                         } else if (!player.fixedColor) {
                             const otherAuth = [...room.players.values()].find(p => p !== player && p.authenticated);
-                            if (otherAuth) {
-                                player.color = otherAuth.color === 'w' ? 'b' : 'w';
-                            }
+                            if (otherAuth) player.color = otherAuth.color === 'w' ? 'b' : 'w';
                         }
                         player.wallet = recovered;
                         player.authenticated = true;
@@ -2119,15 +2946,12 @@ server.on('connection', (ws, req) => {
                         room.openingTimerStart = Date.now();
                     }
 
-                    sendSafe(ws, { type: 'WALLET_REGISTERED', color: player.color, username: player.username });
+                    sendSafe(ws, { type: 'WALLET_REGISTERED', color: player.color, username: player.username, fundedFromVault: !!room.fundedFromVault });
                     sendSafe(ws, { type: 'RATINGS_UPDATED', ratings: getRatingsObject(recovered) });
                     broadcastToRoom(currentMatchId, buildGameStateSnapshot(room));
 
-                    if (wasReconnect) {
-                        broadcastToRoom(currentMatchId, { type: 'OPPONENT_RECONNECTED' }, ws);
-                    } else if (room.players.size === 2) {
-                        broadcastToRoom(currentMatchId, { type: 'OPPONENT_JOINED' }, ws);
-                    }
+                    if (wasReconnect) broadcastToRoom(currentMatchId, { type: 'OPPONENT_RECONNECTED' }, ws);
+                    else if (room.players.size === 2) broadcastToRoom(currentMatchId, { type: 'OPPONENT_JOINED' }, ws);
 
                     syncRoomPlayerIdentities(room);
                     social.notifyPresenceChange(recovered);
@@ -2138,7 +2962,7 @@ server.on('connection', (ws, req) => {
                 return;
             }
 
-            // ---------- INSTANT CLIENT TIMEOUT CLAIM / CLOCK CHECK ----------
+            // ---------- TIMEOUT CLAIM / CLOCK CHECK ----------
             if (type === 'CLAIM_TIMEOUT' || type === 'CHECK_CLOCK') {
                 if (!currentMatchId) return;
                 const room = rooms.get(currentMatchId);
@@ -2147,14 +2971,8 @@ server.on('connection', (ws, req) => {
 
                 const now = Date.now();
                 const { whiteMs, blackMs, clocksActive } = getLiveClocksMs(room, now);
-                if (room.chess.turn() === 'w' && whiteMs <= 0) {
-                    triggerFlagTimeout(room, currentMatchId, 'w');
-                    return;
-                }
-                if (room.chess.turn() === 'b' && blackMs <= 0) {
-                    triggerFlagTimeout(room, currentMatchId, 'b');
-                    return;
-                }
+                if (room.chess.turn() === 'w' && whiteMs <= 0) { triggerFlagTimeout(room, currentMatchId, 'w'); return; }
+                if (room.chess.turn() === 'b' && blackMs <= 0) { triggerFlagTimeout(room, currentMatchId, 'b'); return; }
 
                 sendSafe(ws, {
                     type: 'CLOCK_SYNC',
@@ -2168,35 +2986,27 @@ server.on('connection', (ws, req) => {
                 return;
             }
 
-            // ---------- CHESS MOVE (STRICT FLAG CHECK + FAIR LAG COMP + SYMMETRICAL INC) ----------
+            // ---------- CHESS MOVE ----------
             if (type === 'CHESS_MOVE') {
                 if (!currentMatchId) return;
                 const room = rooms.get(currentMatchId);
                 if (!room || room.gameEnded) return;
 
+                if (room.cubeOffer || room.pendingCubeEscalation) {
+                    sendSafe(ws, { type: 'MOVE_ERROR', reason: 'Resolve pending Doubling Cube proposal before moving.' });
+                    return;
+                }
+
                 const player = room.players.get(ws.sessionId);
-                if (!player) {
-                    sendSafe(ws, { type: 'MOVE_ERROR', reason: 'Player not found' });
-                    return;
-                }
-                if (room.isPaidMode && !player.authenticated) {
-                    sendSafe(ws, { type: 'MOVE_ERROR', reason: 'Not authenticated' });
-                    return;
-                }
-                if (room.chess.turn() !== player.color) {
-                    sendSafe(ws, { type: 'MOVE_ERROR', reason: 'Not your turn' });
-                    return;
-                }
+                if (!player) { sendSafe(ws, { type: 'MOVE_ERROR', reason: 'Player not found' }); return; }
+                if (room.isPaidMode && !player.authenticated) { sendSafe(ws, { type: 'MOVE_ERROR', reason: 'Not authenticated' }); return; }
+                if (room.chess.turn() !== player.color) { sendSafe(ws, { type: 'MOVE_ERROR', reason: 'Not your turn' }); return; }
 
                 const now = Date.now();
                 const plyBeforeMove = room.chess.history().length;
 
-                // 1. Check timeout BEFORE applying the move (only once clocks are actively running: ply >= 2)
                 if (plyBeforeMove >= 2 && room.turnStartedAt) {
-                    const oneWayCompMs = Math.min(
-                        MAX_LAG_COMP_MS,
-                        Math.max(0, Math.round((ws.rttMs || (DEFAULT_LAG_COMP_MS * 2)) / 2))
-                    );
+                    const oneWayCompMs = Math.min(MAX_LAG_COMP_MS, Math.max(0, Math.round((ws.rttMs || (DEFAULT_LAG_COMP_MS * 2)) / 2)));
                     const rawElapsedMs = Math.max(0, now - room.turnStartedAt);
                     const effectiveElapsedMs = Math.max(0, rawElapsedMs - oneWayCompMs);
 
@@ -2204,7 +3014,6 @@ server.on('connection', (ws, req) => {
                     const updatedRemainingMs = currentRemainingMs - effectiveElapsedMs;
 
                     if (updatedRemainingMs <= 0) {
-                        // Flagged before the move arrived — reject move & end game by FIDE timeout
                         triggerFlagTimeout(room, currentMatchId, player.color);
                         return;
                     }
@@ -2218,7 +3027,6 @@ server.on('connection', (ws, req) => {
                     }
                 }
 
-                // 2. Validate & apply move on authoritative board
                 let move = null;
                 try {
                     if (typeof message.from !== 'string' || typeof message.to !== 'string') throw new Error('bad input');
@@ -2241,10 +3049,6 @@ server.on('connection', (ws, req) => {
                 const plyAfterMove = room.chess.history().length;
                 let incAddedThisMove = 0;
 
-                // 3. Symmetrical Lichess/Chess.com Clock Transitions:
-                // - Ply 1 (White move 1): clocks still paused; reset opening abort timer for Black
-                // - Ply 2 (Black move 1): clocks start NOW (turnStartedAt = now); NO free +inc on move 1
-                // - Ply 3+ (White move 2+): clocks running; add +incMs symmetrically to the mover
                 if (plyAfterMove === 1) {
                     room.openingTimerStart = now;
                     room.turnStartedAt = null;
@@ -2265,6 +3069,18 @@ server.on('connection', (ws, req) => {
                     room.turnStartedAt = now;
                 }
                 room.moveIncHistory.push({ color: player.color, incAddedMs: incAddedThisMove });
+
+                // Auto-lock V2 spectator prediction pool after Move 10 (ply 20) to block engine frontrunning
+                if (isV2Contract && room.isPaidMode && plyAfterMove === 20 && !room.predictionPoolLocked) {
+                    room.predictionPoolLocked = true;
+                    const cId = ensureBytes32(currentMatchId);
+                    escrowContract.predictionPools(cId).then((pool) => {
+                        const tot = BigInt(pool.totalWhite || 0) + BigInt(pool.totalBlack || 0) + BigInt(pool.totalDraw || 0);
+                        if (tot > 0n && !pool.locked) {
+                            relayer.enqueueLockPredictionPool(currentMatchId);
+                        }
+                    }).catch(() => {});
+                }
 
                 room.lastSyncBroadcastAt = now;
                 const clocksActive = plyAfterMove >= 2 && !chessIsGameOver(room.chess);
@@ -2316,19 +3132,17 @@ server.on('connection', (ws, req) => {
                     sendSafe(ws, { type: 'ERROR', reason: 'Not authenticated.' });
                     return;
                 }
-
                 if (room.chess.history().length < 2) {
                     sendSafe(ws, { type: 'ERROR', reason: 'Use Abort before the game has started.' });
                     return;
                 }
-
                 const winnerColor = player.color === 'w' ? 'b' : 'w';
                 broadcastToRoom(currentMatchId, { type: 'RESIGN', fromClientId: ws.sessionId, winnerColor }, ws);
                 finalizeGameEnd(room, currentMatchId, winnerColor, 'resignation');
                 return;
             }
 
-            // ---------- ABORT MATCH ----------
+            // ---------- ABORT ----------
             if (type === 'ABORT_MATCH') {
                 if (!currentMatchId) return;
                 const room = rooms.get(currentMatchId);
@@ -2338,12 +3152,10 @@ server.on('connection', (ws, req) => {
                     sendSafe(ws, { type: 'ERROR', reason: 'Not authenticated to abort this match.' });
                     return;
                 }
-
                 if (room.chess.history().length >= 2) {
                     sendSafe(ws, { type: 'ERROR', reason: 'Cannot abort after game has started.' });
                     return;
                 }
-
                 abortRoomAndRefund(room, currentMatchId, 'player_abort');
                 return;
             }
@@ -2378,7 +3190,7 @@ server.on('connection', (ws, req) => {
                 return;
             }
 
-            // ---------- TAKEBACK REQUEST & RESPONSE (STANDARD CHESS TAKEBACK) ----------
+            // ---------- TAKEBACK ----------
             if (type === 'TAKEBACK_OFFER') {
                 if (!currentMatchId) return;
                 const room = rooms.get(currentMatchId);
@@ -2388,31 +3200,17 @@ server.on('connection', (ws, req) => {
                     sendSafe(ws, { type: 'ERROR', reason: 'Not authenticated.' });
                     return;
                 }
-
                 const historyLen = room.chess.history().length;
-                // Standard Lichess/Chess.com rule:
-                // - If it is opponent's turn (requester just moved), undo 1 ply (returns turn to requester).
-                // - If it is requester's turn (opponent already replied), undo 2 plies (returns turn to requester).
                 const pliesToUndo = (room.chess.turn() !== player.color) ? 1 : 2;
                 if (historyLen < pliesToUndo) {
                     sendSafe(ws, { type: 'ERROR', reason: 'No move available to take back.' });
                     return;
                 }
-
-                if (room.takebackOffer) {
-                    if (room.takebackOffer.fromSessionId === ws.sessionId) {
-                        sendSafe(ws, { type: 'ERROR', reason: 'Takeback request already pending.' });
-                        return;
-                    }
+                if (room.takebackOffer && room.takebackOffer.fromSessionId === ws.sessionId) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Takeback request already pending.' });
+                    return;
                 }
-
-                room.takebackOffer = {
-                    fromSessionId: ws.sessionId,
-                    fromColor: player.color,
-                    pliesToUndo,
-                    plyCountAtOffer: historyLen
-                };
-
+                room.takebackOffer = { fromSessionId: ws.sessionId, fromColor: player.color, pliesToUndo, plyCountAtOffer: historyLen };
                 broadcastToRoom(currentMatchId, {
                     type: 'TAKEBACK_OFFER',
                     fromClientId: ws.sessionId,
@@ -2420,11 +3218,7 @@ server.on('connection', (ws, req) => {
                     fromName: player.username || 'Opponent',
                     pliesToUndo
                 }, ws);
-
-                sendSafe(ws, {
-                    type: 'TAKEBACK_SENT',
-                    pliesToUndo
-                });
+                sendSafe(ws, { type: 'TAKEBACK_SENT', pliesToUndo });
                 return;
             }
 
@@ -2437,22 +3231,14 @@ server.on('connection', (ws, req) => {
 
                 const offer = room.takebackOffer;
                 if (!offer || offer.fromSessionId === ws.sessionId) return;
-
                 room.takebackOffer = null;
 
                 if (!message.accepted) {
-                    broadcastToRoom(currentMatchId, {
-                        type: 'TAKEBACK_DECLINED',
-                        fromClientId: ws.sessionId
-                    });
+                    broadcastToRoom(currentMatchId, { type: 'TAKEBACK_DECLINED', fromClientId: ws.sessionId });
                     return;
                 }
-
                 if (room.chess.history().length !== offer.plyCountAtOffer) {
-                    broadcastToRoom(currentMatchId, {
-                        type: 'TAKEBACK_CANCELLED',
-                        reason: 'board_changed'
-                    });
+                    broadcastToRoom(currentMatchId, { type: 'TAKEBACK_CANCELLED', reason: 'board_changed' });
                     return;
                 }
 
@@ -2466,14 +3252,10 @@ server.on('connection', (ws, req) => {
                     const undone = room.chess.undo();
                     if (!undone) break;
                     actuallyUndone++;
-                    // Reverse any increment granted on the undone ply to prevent time farming
                     const incRec = room.moveIncHistory.pop();
                     if (incRec && incRec.incAddedMs > 0) {
-                        if (incRec.color === 'w') {
-                            room.whiteTimeMs = Math.max(1000, room.whiteTimeMs - incRec.incAddedMs);
-                        } else {
-                            room.blackTimeMs = Math.max(1000, room.blackTimeMs - incRec.incAddedMs);
-                        }
+                        if (incRec.color === 'w') room.whiteTimeMs = Math.max(1000, room.whiteTimeMs - incRec.incAddedMs);
+                        else room.blackTimeMs = Math.max(1000, room.blackTimeMs - incRec.incAddedMs);
                     }
                 }
 
@@ -2482,13 +3264,8 @@ server.on('connection', (ws, req) => {
                 room.drawOfferFrom = null;
 
                 const plyAfter = room.chess.history().length;
-                if (plyAfter >= 2) {
-                    room.turnStartedAt = now;
-                    room.openingTimerStart = null;
-                } else {
-                    room.turnStartedAt = null;
-                    room.openingTimerStart = now;
-                }
+                if (plyAfter >= 2) { room.turnStartedAt = now; room.openingTimerStart = null; }
+                else { room.turnStartedAt = null; room.openingTimerStart = now; }
                 room.lastSyncBroadcastAt = now;
 
                 const verboseHistory = room.chess.history({ verbose: true });
@@ -2508,7 +3285,7 @@ server.on('connection', (ws, req) => {
                 return;
             }
 
-            // ---------- SPECTATOR LOUNGE / RAILBIRD CHAT ----------
+            // ---------- SPECTATOR CHAT ----------
             if (type === 'SPECTATOR_CHAT') {
                 if (!currentMatchId) return;
                 const room = rooms.get(currentMatchId);
@@ -2520,7 +3297,6 @@ server.on('connection', (ws, req) => {
                     sendSafe(ws, { type: 'ERROR', reason: 'Message blocked by server moderation.' });
                     return;
                 }
-
                 const senderName = ws._spectatorName || String(message.sender || 'Spectator').slice(0, 24);
                 broadcastToSpectators(currentMatchId, {
                     type: 'RECEIVE_SPECTATOR_CHAT',
@@ -2531,7 +3307,7 @@ server.on('connection', (ws, req) => {
                 return;
             }
 
-            // ---------- CHAT & REMATCH ----------
+            // ---------- CHAT & REMATCH (STRICTLY SANITIZED) ----------
             if (['CHAT_MESSAGE', 'REMATCH_OFFER', 'REMATCH_RESPONSE'].includes(type)) {
                 if (!currentMatchId) return;
                 const room = rooms.get(currentMatchId);
@@ -2545,16 +3321,16 @@ server.on('connection', (ws, req) => {
                         sendSafe(ws, { type: 'ERROR', reason: 'Message blocked by server moderation.' });
                         return;
                     }
-                    const sanitizedText = String(message.text || '').slice(0, 200);
-                    const sanitizedSender = rp.username || 'Player';
                     broadcastToRoom(currentMatchId, {
                         type: 'RECEIVE_CHAT',
                         fromClientId: ws.sessionId,
-                        sender: sanitizedSender,
-                        text: sanitizedText
+                        sender: rp.username || 'Player',
+                        text: String(message.text || '').slice(0, 200)
                     }, ws);
-                } else {
-                    broadcastToRoom(currentMatchId, { ...message, fromClientId: ws.sessionId }, ws);
+                } else if (type === 'REMATCH_OFFER') {
+                    broadcastToRoom(currentMatchId, { type: 'REMATCH_OFFER', fromClientId: ws.sessionId }, ws);
+                } else if (type === 'REMATCH_RESPONSE') {
+                    broadcastToRoom(currentMatchId, { type: 'REMATCH_RESPONSE', accepted: !!message.accepted, fromClientId: ws.sessionId }, ws);
                 }
                 return;
             }
@@ -2568,15 +3344,15 @@ server.on('connection', (ws, req) => {
         if (c <= 0) connsPerIp.delete(ip);
         else connsPerIp.set(ip, c);
 
-        if (ws.sessionId) {
-            clientMessageCounts.delete(ws.sessionId);
-        }
+        if (ws.sessionId) clientMessageCounts.delete(ws.sessionId);
 
-        // Clean up social presence on disconnect
         social.onDisconnect(ws);
 
         for (const tc of Object.keys(freeQueues)) {
             freeQueues[tc] = freeQueues[tc].filter(entry => entry.ws !== ws);
+        }
+        for (const tc of Object.keys(vaultQueues)) {
+            vaultQueues[tc] = vaultQueues[tc].filter(entry => entry.ws !== ws);
         }
 
         if (currentMatchId && rooms.has(currentMatchId)) {
@@ -2620,23 +3396,30 @@ server.on('connection', (ws, req) => {
 server.on('close', () => clearInterval(heartbeatInterval));
 
 // =====================================================================
-// 9. BOOT SEQUENCE (Initialize Storage -> Load Ratings -> Listen)
+// 9. BOOT SEQUENCE & GRACEFUL SHUTDOWN
 // =====================================================================
+async function gracefulShutdown(signal) {
+    console.log(`[SHUTDOWN] Received ${signal}. Flushing persistent stores...`);
+    try {
+        await saveRatings();
+        if (typeof social.flush === 'function') await social.flush();
+    } catch (_) {}
+    process.exit(0);
+}
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+
 (async function bootServer() {
     await initExternalStorage();
     await loadRatings();
-    if (typeof social.init === 'function') {
-        await social.init();
-    } else if (typeof social.loadDb === 'function') {
-        await social.loadDb();
-    }
+    if (typeof social.init === 'function') await social.init();
+    else if (typeof social.loadDb === 'function') await social.loadDb();
+
+    await detectChainAndContractVersion();
 
     httpServer.listen(PORT, '0.0.0.0', () => {
-        console.log(`🚀 LitChess Web App & WebSocket Oracle live at: http://localhost:${PORT}`);
+        console.log(`🚀 LitChess V3 Web App & Zero-Trust Oracle live at: http://localhost:${PORT}`);
 
-        // =================================================================
-        // RENDER KEEP-ALIVE SELF-PING (Uses https for https:// URLs)
-        // =================================================================
         const SELF_URL = process.env.RENDER_EXTERNAL_URL;
         if (SELF_URL) {
             const clientLib = SELF_URL.startsWith('https://') ? https : http;
@@ -2644,8 +3427,6 @@ server.on('close', () => clearInterval(heartbeatInterval));
             setInterval(() => {
                 clientLib.get(`${SELF_URL}/health`, r => r.resume()).on('error', () => {});
             }, 10 * 60 * 1000);
-        } else {
-            console.log('[KEEPALIVE] RENDER_EXTERNAL_URL not set – self-ping disabled (local/dev mode).');
         }
     });
 })();

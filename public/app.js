@@ -1,7 +1,16 @@
 /**
  * ============================================================================
- * LITCHESS INSTITUTIONAL CLIENT ENGINE (public/app.js)
- * Wired to LitSocial (public/social.js) + Zero-Trust Oracle (server.js)
+ * LITCHESS INSTITUTIONAL CLIENT ENGINE (public/app.js) — V3 VAULT & CUBE BUILD
+ * Wired to LitSocial (public/social.js) + Zero-Trust Oracle V3 (server.js)
+ * Upgrades:
+ *  - Auto-syncs CONTRACT_ADDRESS, CHAIN_ID & V2 capability from /api/config
+ *  - Non-Custodial Session Vault UI (Deposit, Withdraw, 24h Bounded Session Key)
+ *  - Zero-Popup Instant Vault Matchmaking (EIP-712 VaultMatchAgreement)
+ *  - Elo-Calibrated Asymmetric Odds wagering toggle
+ *  - Mid-Game Doubling Cube (2x -> 4x -> 8x via dual EIP-712 co-signing)
+ *  - Zero-Trust EIP-712 Co-Signed Settlement (resolveMatchBySignedState)
+ *  - All Part 2 hardened fixes intact (sessionStorage keys, premoves, spectator
+ *    win banners, iterative-deepening bot, monotonic evalReqId, challenge boot)
  * ============================================================================
  */
 
@@ -19,6 +28,7 @@ function normalizeStake(raw) {
     const s = n.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
     return (s === '' || s === '0') ? null : s;
 }
+window.normalizeStake = normalizeStake;
 
 const GUEST_ID_KEY = 'litchess_guest_id';
 const GUEST_NAME_KEY = 'litchess_guest_name';
@@ -68,6 +78,11 @@ var myAssignedColor = 'w';
 
 var currentMode = '2p';
 var isPaidMode = true;
+var isVaultMatch = false;
+var cubeMultiplier = 1;
+var cubeOwner = null;
+var pendingCubeOffer = false;
+var pendingCubeSent = false;
 var isBotThinking = false;
 var gameResultSettled = false;
 var isMatchActive = false;
@@ -79,11 +94,22 @@ var isAuthenticated = false;
 var pendingPremoves = [];
 var selectedSquare = null;
 var lastTimeoutClaimAt = 0;
+var evalReqCounter = 0;
+var openingCountdownInterval = null;
 
 const STORAGE_KEY = 'litchess_game_state';
-const SESSION_DELEGATE_PREFIX = 'litchess_delegate_auth_';
-const CONTRACT_ADDRESS = "0xb70B81A22cb63456c9f612B8F4d4082225F6afc4";
-const USERNAME_REGISTRY_ADDRESS = "0x7ff44d488B5e75adF4ba35B9fbAca68ce9BE92AE";
+const SESSION_DELEGATE_PREFIX = 'litchess_delegate_v2_';
+const LEGACY_DELEGATE_PREFIX = 'litchess_delegate_auth_';
+const VAULT_DELEGATE_PREFIX = 'litchess_vault_key_';
+const DELEGATE_TTL_MS = 24 * 60 * 60 * 1000;
+
+var CONTRACT_ADDRESS = "0xd5CD3c90eBF65052711a9d3215C71eb1a5f73CAE";
+var USERNAME_REGISTRY_ADDRESS = "0x7ff44d488B5e75adF4ba35B9fbAca68ce9BE92AE";
+var ACTIVE_CHAIN_ID = 4441;
+var contractSupportsV2Vault = false;
+var cachedVaultBalanceEth = 0;
+var cachedVaultSession = null;
+
 const USERNAME_REGISTRY_ABI = [
     "function registerUsername(string _name) external",
     "function getUsername(address _user) external view returns (string)"
@@ -91,37 +117,73 @@ const USERNAME_REGISTRY_ABI = [
 var completedMatches = new Set();
 
 // ============================================================================
-// 0. CRYPTOGRAPHIC DELEGATED SESSION KEY MANAGER (1-PROMPT UX, ZERO-TRUST AUTH)
+// 0. SERVER CONFIG SYNC & DELEGATED SESSION KEY MANAGERS (sessionStorage)
 // ============================================================================
+async function syncServerPublicConfig() {
+    try {
+        const res = await fetch('/api/config', { cache: 'no-store' });
+        if (!res.ok) return;
+        const cfg = await res.json();
+        if (cfg.contractAddress && ethers.utils.isAddress(cfg.contractAddress)) {
+            CONTRACT_ADDRESS = cfg.contractAddress;
+        }
+        if (cfg.usernameRegistryAddress && ethers.utils.isAddress(cfg.usernameRegistryAddress)) {
+            USERNAME_REGISTRY_ADDRESS = cfg.usernameRegistryAddress;
+        }
+        if (cfg.chainId) ACTIVE_CHAIN_ID = Number(cfg.chainId);
+        if (typeof cfg.isV2Contract === 'boolean') {
+            contractSupportsV2Vault = cfg.isV2Contract;
+            if (contractSupportsV2Vault) contractSupportsExtendedTc = true;
+            updateVaultAvailabilityUI();
+        }
+    } catch (_) {}
+}
+
 let pendingDelegatePromise = null;
+
+function purgeLegacyLocalStorageDelegate(cleanWallet) {
+    try { localStorage.removeItem(LEGACY_DELEGATE_PREFIX + cleanWallet); } catch (_) {}
+}
 
 function getCachedDelegatedSession(walletAddress) {
     if (!walletAddress) return null;
     const cleanWallet = walletAddress.toLowerCase();
+    purgeLegacyLocalStorageDelegate(cleanWallet);
     const storageKey = SESSION_DELEGATE_PREFIX + cleanWallet;
     try {
-        const cachedRaw = localStorage.getItem(storageKey);
+        const cachedRaw = sessionStorage.getItem(storageKey);
         if (cachedRaw) {
             const cached = JSON.parse(cachedRaw);
-            if (cached && cached.delegatePrivateKey && cached.delegateAddress && cached.delegateSignature) {
+            if (
+                cached &&
+                cached.delegatePrivateKey &&
+                cached.delegateAddress &&
+                cached.delegateSignature &&
+                cached.delegateExpiresAt &&
+                Date.now() < Number(cached.delegateExpiresAt) - 60000
+            ) {
                 const delegateWallet = new ethers.Wallet(cached.delegatePrivateKey);
                 const cleanDelegate = delegateWallet.address.toLowerCase();
-                const expectedMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}`;
+                const expMs = Number(cached.delegateExpiresAt);
+                const expectedMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}_${expMs}`;
                 const recovered = ethers.utils.verifyMessage(expectedMsg, cached.delegateSignature).toLowerCase();
                 if (recovered === cleanWallet && cleanDelegate === cached.delegateAddress.toLowerCase()) {
                     return {
                         delegateWallet,
                         delegateAddress: cleanDelegate,
-                        delegateSignature: cached.delegateSignature
+                        delegateSignature: cached.delegateSignature,
+                        delegateExpiresAt: expMs
                     };
                 }
             }
+            sessionStorage.removeItem(storageKey);
         }
     } catch (_) {
-        localStorage.removeItem(storageKey);
+        try { sessionStorage.removeItem(storageKey); } catch (__) {}
     }
     return null;
 }
+window.getCachedDelegatedSession = getCachedDelegatedSession;
 
 async function getOrCreateDelegatedSession(walletAddress, signerInstance) {
     if (!walletAddress || !signerInstance) return null;
@@ -136,20 +198,23 @@ async function getOrCreateDelegatedSession(walletAddress, signerInstance) {
         try {
             const delegateWallet = ethers.Wallet.createRandom();
             const cleanDelegate = delegateWallet.address.toLowerCase();
-            const expectedMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}`;
+            const delegateExpiresAt = Date.now() + DELEGATE_TTL_MS;
+            const expectedMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}_${delegateExpiresAt}`;
             const delegateSignature = await signerInstance.signMessage(expectedMsg);
 
             const payload = {
                 wallet: cleanWallet,
                 delegateAddress: cleanDelegate,
                 delegatePrivateKey: delegateWallet.privateKey,
-                delegateSignature
+                delegateSignature,
+                delegateExpiresAt
             };
-            localStorage.setItem(storageKey, JSON.stringify(payload));
+            sessionStorage.setItem(storageKey, JSON.stringify(payload));
             return {
                 delegateWallet,
                 delegateAddress: cleanDelegate,
-                delegateSignature
+                delegateSignature,
+                delegateExpiresAt
             };
         } finally {
             pendingDelegatePromise = null;
@@ -157,6 +222,34 @@ async function getOrCreateDelegatedSession(walletAddress, signerInstance) {
     })();
 
     return pendingDelegatePromise;
+}
+window.getOrCreateDelegatedSession = getOrCreateDelegatedSession;
+
+// On-chain Vault Session Delegate Key (stored strictly in sessionStorage)
+function getLocalVaultDelegateWallet(walletAddress) {
+    if (!walletAddress) return null;
+    try {
+        const raw = sessionStorage.getItem(VAULT_DELEGATE_PREFIX + walletAddress.toLowerCase());
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.privateKey) {
+            return new ethers.Wallet(parsed.privateKey);
+        }
+    } catch (_) {}
+    return null;
+}
+
+function saveLocalVaultDelegateWallet(walletAddress, delegateWallet) {
+    if (!walletAddress || !delegateWallet) return;
+    sessionStorage.setItem(
+        VAULT_DELEGATE_PREFIX + walletAddress.toLowerCase(),
+        JSON.stringify({ address: delegateWallet.address.toLowerCase(), privateKey: delegateWallet.privateKey })
+    );
+}
+
+function clearLocalVaultDelegateWallet(walletAddress) {
+    if (!walletAddress) return;
+    try { sessionStorage.removeItem(VAULT_DELEGATE_PREFIX + walletAddress.toLowerCase()); } catch (_) {}
 }
 
 // ============================================================================
@@ -175,6 +268,7 @@ function showToast(message, type = 'info', duration = 4000) {
         setTimeout(() => toast.remove(), 260);
     }, duration);
 }
+window.showToast = showToast;
 
 // ============================================================================
 // 2. PROCEDURAL WEB AUDIO SYNTHESIZER & GLOBAL EVENT BUS
@@ -285,7 +379,7 @@ const EventBus = {
 window.EventBus = EventBus;
 
 // ============================================================================
-// 3. ALPHA-BETA BOT ENGINE (QUIESCENCE, CHECK EXTENSIONS, BISHOP PAIR & KING PST)
+// 3. ITERATIVE-DEEPENING ALPHA-BETA ENGINE (TIME-BUDGETED + DISTINCT MASTER)
 // ============================================================================
 const botWorkerCode = `
     importScripts('https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js');
@@ -365,6 +459,18 @@ const botWorkerCode = `
         ]
     };
 
+    let searchDeadline = 0;
+    let searchAborted = false;
+    let nodesVisited = 0;
+
+    function isTimeUp() {
+        nodesVisited++;
+        if ((nodesVisited & 511) === 0 && Date.now() >= searchDeadline) {
+            searchAborted = true;
+        }
+        return searchAborted;
+    }
+
     function isEndgamePhase(board) {
         let queens = 0;
         let minorMajor = 0;
@@ -396,9 +502,7 @@ const botWorkerCode = `
                 const base = PIECE_VALUES[piece.type] || 0;
                 const sqIdx = piece.color === 'w' ? (r * 8 + c) : ((7 - r) * 8 + c);
                 let table = PST[piece.type];
-                if (piece.type === 'k') {
-                    table = endgame ? PST.k_endgame : PST.k_midgame;
-                }
+                if (piece.type === 'k') table = endgame ? PST.k_endgame : PST.k_midgame;
                 const bonus = (table && table[sqIdx]) || 0;
                 if (piece.color === 'w') score += (base + bonus);
                 else score -= (base + bonus);
@@ -410,8 +514,12 @@ const botWorkerCode = `
         return score;
     }
 
-    function orderMoves(moves) {
+    function orderMoves(moves, pvMoveSan = null) {
         return moves.sort((a, b) => {
+            if (pvMoveSan) {
+                if (a.san === pvMoveSan) return -1;
+                if (b.san === pvMoveSan) return 1;
+            }
             const scoreA = (a.captured ? (PIECE_VALUES[a.captured] * 10 - PIECE_VALUES[a.piece]) : 0) + (a.promotion ? 850 : 0);
             const scoreB = (b.captured ? (PIECE_VALUES[b.captured] * 10 - PIECE_VALUES[b.piece]) : 0) + (b.promotion ? 850 : 0);
             return scoreB - scoreA;
@@ -420,9 +528,7 @@ const botWorkerCode = `
 
     function quiescence(game, alpha, beta, maximizingWhite, qDepth) {
         const standPat = evaluateWhitePerspective(game);
-        if (qDepth <= 0 || game.game_over()) {
-            return standPat;
-        }
+        if (qDepth <= 0 || game.game_over() || isTimeUp()) return standPat;
 
         if (maximizingWhite) {
             if (standPat >= beta) return beta;
@@ -432,15 +538,14 @@ const botWorkerCode = `
             if (beta > standPat) beta = standPat;
         }
 
-        const tacticalMoves = orderMoves(
-            game.moves({ verbose: true }).filter(m => m.captured || m.promotion)
-        );
+        const tacticalMoves = orderMoves(game.moves({ verbose: true }).filter(m => m.captured || m.promotion));
 
         if (maximizingWhite) {
             for (let i = 0; i < tacticalMoves.length; i++) {
                 game.move(tacticalMoves[i]);
                 const score = quiescence(game, alpha, beta, false, qDepth - 1);
                 game.undo();
+                if (searchAborted) return alpha;
                 if (score >= beta) return beta;
                 if (score > alpha) alpha = score;
             }
@@ -450,6 +555,7 @@ const botWorkerCode = `
                 game.move(tacticalMoves[i]);
                 const score = quiescence(game, alpha, beta, true, qDepth - 1);
                 game.undo();
+                if (searchAborted) return beta;
                 if (score <= alpha) return alpha;
                 if (score < beta) beta = score;
             }
@@ -458,19 +564,15 @@ const botWorkerCode = `
     }
 
     function alphabeta(game, depth, alpha, beta, maximizingWhite, checkExtensions) {
-        if (game.game_over()) {
-            return evaluateWhitePerspective(game);
-        }
+        if (game.game_over() || isTimeUp()) return evaluateWhitePerspective(game);
 
         let effectiveDepth = depth;
-        if (effectiveDepth <= 0 && game.in_check() && checkExtensions < 2) {
+        if (effectiveDepth <= 0 && game.in_check() && checkExtensions < 1) {
             effectiveDepth = 1;
             checkExtensions++;
         }
 
-        if (effectiveDepth <= 0) {
-            return quiescence(game, alpha, beta, maximizingWhite, 4);
-        }
+        if (effectiveDepth <= 0) return quiescence(game, alpha, beta, maximizingWhite, 3);
 
         const moves = orderMoves(game.moves({ verbose: true }));
         if (maximizingWhite) {
@@ -479,6 +581,7 @@ const botWorkerCode = `
                 game.move(moves[i]);
                 const ev = alphabeta(game, effectiveDepth - 1, alpha, beta, false, checkExtensions);
                 game.undo();
+                if (searchAborted) return maxEval;
                 if (ev > maxEval) maxEval = ev;
                 if (ev > alpha) alpha = ev;
                 if (beta <= alpha) break;
@@ -490,6 +593,7 @@ const botWorkerCode = `
                 game.move(moves[i]);
                 const ev = alphabeta(game, effectiveDepth - 1, alpha, beta, true, checkExtensions);
                 game.undo();
+                if (searchAborted) return minEval;
                 if (ev < minEval) minEval = ev;
                 if (ev < beta) beta = ev;
                 if (beta <= alpha) break;
@@ -498,45 +602,61 @@ const botWorkerCode = `
         }
     }
 
-    function findBestMoveForPosition(game, depth) {
-        const moves = orderMoves(game.moves({ verbose: true }));
-        if (moves.length === 0) return { bestMove: null, bestValue: evaluateWhitePerspective(game) };
+    function searchIterative(game, maxDepth, budgetMs) {
+        const rootMoves = game.moves({ verbose: true });
+        if (rootMoves.length === 0) return { bestMove: null, bestValue: evaluateWhitePerspective(game) };
+        if (rootMoves.length === 1) return { bestMove: rootMoves[0], bestValue: evaluateWhitePerspective(game) };
+
+        searchDeadline = Date.now() + budgetMs;
+        searchAborted = false;
+        nodesVisited = 0;
 
         const isWhite = game.turn() === 'w';
-        let bestMove = moves[0];
-        let bestValue = isWhite ? -Infinity : Infinity;
-        let alpha = -Infinity;
-        let beta = Infinity;
+        let bestMove = rootMoves[0];
+        let bestValue = 0;
 
-        for (let i = 0; i < moves.length; i++) {
-            game.move(moves[i]);
-            const val = alphabeta(game, depth - 1, alpha, beta, !isWhite, 0);
-            game.undo();
-            if (isWhite) {
-                if (val > bestValue) {
-                    bestValue = val;
-                    bestMove = moves[i];
+        for (let depth = 1; depth <= maxDepth; depth++) {
+            const ordered = orderMoves(rootMoves.slice(), bestMove ? bestMove.san : null);
+            let iterBestMove = ordered[0];
+            let iterBestVal = isWhite ? -Infinity : Infinity;
+            let alpha = -Infinity;
+            let beta = Infinity;
+
+            for (let i = 0; i < ordered.length; i++) {
+                game.move(ordered[i]);
+                const val = alphabeta(game, depth - 1, alpha, beta, !isWhite, 0);
+                game.undo();
+                if (searchAborted) break;
+
+                if (isWhite) {
+                    if (val > iterBestVal) { iterBestVal = val; iterBestMove = ordered[i]; }
+                    if (val > alpha) alpha = val;
+                } else {
+                    if (val < iterBestVal) { iterBestVal = val; iterBestMove = ordered[i]; }
+                    if (val < beta) beta = val;
                 }
-                if (val > alpha) alpha = val;
+            }
+
+            if (!searchAborted) {
+                bestMove = iterBestMove;
+                bestValue = iterBestVal;
+                if (Math.abs(bestValue) > 90000) break;
             } else {
-                if (val < bestValue) {
-                    bestValue = val;
-                    bestMove = moves[i];
-                }
-                if (val < beta) beta = val;
+                break;
             }
         }
         return { bestMove, bestValue };
     }
 
     self.onmessage = function(e) {
-        const { type, fen, difficulty } = e.data;
+        const { type, fen, difficulty, reqId } = e.data;
         const game = new Chess(fen);
 
         if (type === 'EVAL') {
-            const searchRes = findBestMoveForPosition(game, 2);
+            const searchRes = searchIterative(game, 2, 350);
             self.postMessage({
                 type: 'EVAL_RESULT',
+                reqId: reqId || 0,
                 centipawns: searchRes.bestValue,
                 bestMoveSan: searchRes.bestMove ? searchRes.bestMove.san : null,
                 bestMoveFrom: searchRes.bestMove ? searchRes.bestMove.from : null,
@@ -552,16 +672,19 @@ const botWorkerCode = `
         }
 
         if (difficulty === 'easy') {
-            const topPool = moves.slice(0, Math.min(moves.length, 4));
+            const topPool = moves.slice(0, Math.min(moves.length, 5));
             const randomMove = topPool[Math.floor(Math.random() * topPool.length)];
             self.postMessage({ type: 'BOT_MOVE', move: randomMove });
             return;
         }
 
-        const depthMap = { medium: 2, hard: 3, master: 3 };
-        const depth = depthMap[difficulty] || 3;
-        const result = findBestMoveForPosition(game, depth);
-
+        const configMap = {
+            medium: { depth: 2, budgetMs: 450 },
+            hard:   { depth: 3, budgetMs: 1100 },
+            master: { depth: 4, budgetMs: 2200 }
+        };
+        const cfg = configMap[difficulty] || configMap.hard;
+        const result = searchIterative(game, cfg.depth, cfg.budgetMs);
         self.postMessage({ type: 'BOT_MOVE', move: result.bestMove, evalCp: result.bestValue });
     };
 `;
@@ -569,62 +692,47 @@ const botBlob = new Blob([botWorkerCode], { type: 'application/javascript' });
 var botWorker = new Worker(URL.createObjectURL(botBlob));
 
 // ============================================================================
-// 4. CONTRACT CONFIGURATION
+// 4. UNIFIED V1 + V2 CONTRACT ABI (Session Vault, Doubling Cube, EIP-712)
 // ============================================================================
-const CONTRACT_ABI = [
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"}],"name":"cancelCreatedMatch","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"address","name":"_serverOracle","type":"address"}],"stateMutability":"nonpayable","type":"constructor"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"address","name":"player","type":"address"},{"indexed":false,"internalType":"uint256","name":"stake","type":"uint256"},{"indexed":false,"internalType":"enum LitChessEscrowclean.TimeControl","name":"tc","type":"uint8"}],"name":"CancelledQueue","type":"event"},
-    {"inputs":[{"internalType":"uint256","name":"_stake","type":"uint256"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"_tc","type":"uint8"}],"name":"cancelQueue","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"bytes32","name":"matchId","type":"bytes32"},{"indexed":true,"internalType":"address","name":"creator","type":"address"},{"indexed":false,"internalType":"uint256","name":"wager","type":"uint256"},{"indexed":false,"internalType":"enum LitChessEscrowclean.TimeControl","name":"tc","type":"uint8"},{"indexed":false,"internalType":"address","name":"ephemeralKey","type":"address"}],"name":"ChallengeCreated","type":"event"},
-    {"inputs":[],"name":"claimFailedPayout","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"uint256","name":"_stake","type":"uint256"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"_tc","type":"uint8"}],"name":"clearPendingMatches","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"_tc","type":"uint8"},{"internalType":"address","name":"_ephemeralPublicKey","type":"address"}],"name":"createChallenge","outputs":[],"stateMutability":"payable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"_tc","type":"uint8"}],"name":"createMatch","outputs":[],"stateMutability":"payable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_tourneyId","type":"bytes32"},{"internalType":"uint256","name":"_entryFee","type":"uint256"}],"name":"createTournament","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"address","name":"user","type":"address"},{"indexed":false,"internalType":"uint256","name":"amount","type":"uint256"}],"name":"FallbackBalanceCredited","type":"event"},
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"},{"internalType":"bytes","name":"_signature","type":"bytes"}],"name":"joinChallenge","outputs":[],"stateMutability":"payable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"}],"name":"joinMatch","outputs":[],"stateMutability":"payable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_tourneyId","type":"bytes32"}],"name":"joinTournament","outputs":[],"stateMutability":"payable","type":"function"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"bytes32","name":"matchId","type":"bytes32"}],"name":"MatchAborted","type":"event"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"bytes32","name":"matchId","type":"bytes32"},{"indexed":true,"internalType":"address","name":"creator","type":"address"},{"indexed":false,"internalType":"uint256","name":"wager","type":"uint256"},{"indexed":false,"internalType":"enum LitChessEscrowclean.TimeControl","name":"tc","type":"uint8"}],"name":"MatchCreated","type":"event"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"bytes32","name":"matchId","type":"bytes32"},{"indexed":false,"internalType":"address","name":"winner","type":"address"},{"indexed":false,"internalType":"uint256","name":"payout","type":"uint256"}],"name":"MatchResolved","type":"event"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"bytes32","name":"matchId","type":"bytes32"},{"indexed":false,"internalType":"address","name":"white","type":"address"},{"indexed":false,"internalType":"address","name":"black","type":"address"}],"name":"MatchStarted","type":"event"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"address","name":"oracle","type":"address"},{"indexed":false,"internalType":"bool","name":"authorized","type":"bool"}],"name":"OracleAuthorizationUpdated","type":"event"},
-    {"inputs":[],"name":"pause","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"anonymous":false,"inputs":[],"name":"Paused","type":"event"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"address","name":"player","type":"address"},{"indexed":false,"internalType":"uint256","name":"stake","type":"uint256"},{"indexed":false,"internalType":"enum LitChessEscrowclean.TimeControl","name":"tc","type":"uint8"},{"indexed":false,"internalType":"enum LitChessEscrowclean.ColorPref","name":"pref","type":"uint8"}],"name":"QueuedForMatch","type":"event"},
-    {"inputs":[{"internalType":"uint256","name":"_stake","type":"uint256"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"_tc","type":"uint8"},{"internalType":"enum LitChessEscrowclean.ColorPref","name":"_pref","type":"uint8"}],"name":"queueForMatch","outputs":[],"stateMutability":"payable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"}],"name":"refundStalledMatch","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"},{"internalType":"address","name":"_winner","type":"address"}],"name":"resolveMatch","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"},{"internalType":"address","name":"_winner","type":"address"},{"internalType":"uint256","name":"_moveCount","type":"uint256"},{"internalType":"bytes32","name":"_fenHash","type":"bytes32"},{"internalType":"bytes","name":"_sigWhite","type":"bytes"},{"internalType":"bytes","name":"_sigBlack","type":"bytes"}],"name":"resolveMatchBySignedState","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_tourneyId","type":"bytes32"},{"internalType":"address","name":"_winner","type":"address"}],"name":"resolveTournament","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"_matchId","type":"bytes32"}],"name":"serverAbortMatch","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"address","name":"_oracle","type":"address"},{"internalType":"bool","name":"_authorized","type":"bool"}],"name":"setOracleAuthorization","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[{"internalType":"address","name":"_newOracle","type":"address"}],"name":"setServerOracle","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"bytes32","name":"tourneyId","type":"bytes32"},{"indexed":false,"internalType":"uint256","name":"entryFee","type":"uint256"}],"name":"TournamentCreated","type":"event"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"bytes32","name":"tourneyId","type":"bytes32"},{"indexed":false,"internalType":"address","name":"player","type":"address"}],"name":"TournamentJoined","type":"event"},
-    {"anonymous":false,"inputs":[{"indexed":true,"internalType":"bytes32","name":"tourneyId","type":"bytes32"},{"indexed":false,"internalType":"address","name":"winner","type":"address"},{"indexed":false,"internalType":"uint256","name":"payout","type":"uint256"}],"name":"TournamentResolved","type":"event"},
-    {"inputs":[],"name":"unpause","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"anonymous":false,"inputs":[],"name":"Unpaused","type":"event"},
-    {"inputs":[{"internalType":"address payable","name":"_to","type":"address"}],"name":"withdrawProtocolFees","outputs":[],"stateMutability":"nonpayable","type":"function"},
-    {"inputs":[],"name":"accumulatedProtocolFees","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},
-    {"inputs":[{"internalType":"address","name":"","type":"address"}],"name":"authorizedOracles","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"","type":"bytes32"}],"name":"challengeEphemeralKeys","outputs":[{"internalType":"address","name":"","type":"address"}],"stateMutability":"view","type":"function"},
-    {"inputs":[{"internalType":"address","name":"","type":"address"}],"name":"claimableBalances","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},
-    {"inputs":[],"name":"DOMAIN_SEPARATOR","outputs":[{"internalType":"bytes32","name":"","type":"bytes32"}],"stateMutability":"view","type":"function"},
-    {"inputs":[{"internalType":"uint256","name":"_stake","type":"uint256"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"_tc","type":"uint8"}],"name":"getPendingMatches","outputs":[{"components":[{"internalType":"address","name":"player","type":"address"},{"internalType":"uint256","name":"stake","type":"uint256"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"tc","type":"uint8"},{"internalType":"uint256","name":"timestamp","type":"uint256"},{"internalType":"enum LitChessEscrowclean.ColorPref","name":"pref","type":"uint8"}],"internalType":"struct LitChessEscrowclean.PendingMatch[]","name":"","type":"tuple[]"}],"stateMutability":"view","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"","type":"bytes32"}],"name":"matches","outputs":[{"internalType":"bytes32","name":"matchId","type":"bytes32"},{"internalType":"address payable","name":"playerWhite","type":"address"},{"internalType":"address payable","name":"playerBlack","type":"address"},{"internalType":"uint256","name":"wagerAmount","type":"uint256"},{"internalType":"enum LitChessEscrowclean.MatchStatus","name":"status","type":"uint8"},{"internalType":"uint256","name":"lastMoveTimestamp","type":"uint256"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"timeControl","type":"uint8"}],"stateMutability":"view","type":"function"},
-    {"inputs":[],"name":"owner","outputs":[{"internalType":"address","name":"","type":"address"}],"stateMutability":"view","type":"function"},
-    {"inputs":[],"name":"paused","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},
-    {"inputs":[{"internalType":"uint256","name":"","type":"uint256"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"","type":"uint8"},{"internalType":"uint256","name":"","type":"uint256"}],"name":"pendingMatches","outputs":[{"internalType":"address","name":"player","type":"address"},{"internalType":"uint256","name":"stake","type":"uint256"},{"internalType":"enum LitChessEscrowclean.TimeControl","name":"tc","type":"uint8"},{"internalType":"uint256","name":"timestamp","type":"uint256"},{"internalType":"enum LitChessEscrowclean.ColorPref","name":"pref","type":"uint8"}],"stateMutability":"view","type":"function"},
-    {"inputs":[],"name":"serverOracle","outputs":[{"internalType":"address","name":"","type":"address"}],"stateMutability":"view","type":"function"},
-    {"inputs":[],"name":"STALLED_HATCH_TIME","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},
-    {"inputs":[],"name":"STATE_SETTLEMENT_TYPEHASH","outputs":[{"internalType":"bytes32","name":"","type":"bytes32"}],"stateMutability":"view","type":"function"},
-    {"inputs":[],"name":"TAX_RATE","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"","type":"bytes32"},{"internalType":"address","name":"","type":"address"}],"name":"tournamentParticipants","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},
-    {"inputs":[{"internalType":"bytes32","name":"","type":"bytes32"}],"name":"tournaments","outputs":[{"internalType":"bytes32","name":"tourneyId","type":"bytes32"},{"internalType":"uint256","name":"entryFee","type":"uint256"},{"internalType":"uint256","name":"totalPot","type":"uint256"},{"internalType":"address","name":"creator","type":"address"},{"internalType":"bool","name":"isActive","type":"bool"}],"stateMutability":"view","type":"function"}
+const SHARED_ABI_ENTRIES = [
+    // V1 + V2 Core Matchmaking, Challenges & Tournaments
+    "function queueForMatch(uint256 _stake, uint8 _tc, uint8 _pref) external payable",
+    "function cancelQueue(uint256 _stake, uint8 _tc) external",
+    "function getPendingMatches(uint256 _stake, uint8 _tc) external view returns (tuple(address player, uint256 stake, uint8 tc, uint256 timestamp, uint8 pref)[])",
+    "function createChallenge(bytes32 _matchId, uint8 _tc, address _ephemeralPublicKey) external payable",
+    "function createBoundChallenge(bytes32 _matchId, uint8 _tc, address _ephemeralPublicKey, address _allowedOpponent, uint64 _deadline, bool _useVault, uint256 _vaultStake) external payable",
+    "function joinChallenge(bytes32 _matchId, bytes _signature) external payable",
+    "function cancelCreatedMatch(bytes32 _matchId) external",
+    "function claimFailedPayout() external",
+    "function claimableBalances(address) external view returns (uint256)",
+    "function createTournament(bytes32 _tourneyId, uint256 _entryFee) external",
+    "function joinTournament(bytes32 _tourneyId) external payable",
+    "function tournaments(bytes32) external view returns (bytes32 tourneyId, uint256 entryFee, uint256 totalPot, address creator, bool isActive)",
+    "function tournamentParticipants(bytes32, address) external view returns (bool)",
+    "event MatchStarted(bytes32 indexed matchId, address white, address black)",
+    // V2 Session Vault & Zero-Popup Session Keys
+    "function depositToVault() external payable",
+    "function withdrawFromVault(uint256 _amount) external",
+    "function vaultBalances(address) external view returns (uint256)",
+    "function authorizeVaultSession(address _delegate, uint256 _maxPerMatchStake, uint256 _maxSessionSpend, uint64 _expiresAt) external",
+    "function revokeVaultSession() external",
+    "function vaultSessions(address) external view returns (address delegate, uint256 maxPerMatchStake, uint256 maxSessionSpend, uint256 spentAmount, uint64 expiresAt, uint64 nonce, bool active)",
+    "event MatchStarted(bytes32 indexed matchId, address white, address black, uint256 wagerWhite, uint256 wagerBlack, bool fromVault)"
 ];
+
+const ESCROW_ABI_V1 = [
+    ...SHARED_ABI_ENTRIES,
+    "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl)"
+];
+
+const ESCROW_ABI_V2 = [
+    ...SHARED_ABI_ENTRIES,
+    "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerWhite, uint256 wagerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl, bool fundedFromVault, uint8 cubeMultiplier)"
+];
+
+function getActiveContractAbi() {
+    return contractSupportsV2Vault ? ESCROW_ABI_V2 : ESCROW_ABI_V1;
+}
 
 var playerRatings = { blitz: 2000, bullet: 2000, rapid: 2000 };
 var opponentRatings = { blitz: 2000, bullet: 2000, rapid: 2000 };
@@ -632,7 +740,6 @@ var opponentRatings = { blitz: 2000, bullet: 2000, rapid: 2000 };
 var analysisMovesList = [];
 var analysisCurrentIndex = -1;
 
-var openingMoveTimer = null;
 var chessClockTicker = null;
 var timeControlLimits = { bullet: 60, blitz: 180, blitz3_2: 180, blitz5: 300, rapid: 600 };
 var timeControlIncrements = { bullet: 0, blitz: 0, blitz3_2: 2, blitz5: 0, rapid: 0 };
@@ -644,6 +751,7 @@ var queueTimeout = null;
 var isInQueue = false;
 var queuedStake = 0;
 var queuedTc = 0;
+var isQueuedInVault = false;
 const QUEUE_TIMEOUT_SECONDS = 600;
 let pairingTimeoutId = null;
 let globalMatchStartedListener = null;
@@ -654,6 +762,249 @@ var pendingTakebackSent = false;
 var contractSupportsExtendedTc = false;
 var isSpectator = false;
 var abortFallbackTimer = null;
+
+// ============================================================================
+// 4B. NON-CUSTODIAL SESSION VAULT CONTROLLER
+// ============================================================================
+function updateVaultAvailabilityUI() {
+    const showVault = !!userWalletAddress;
+    $('#btn-open-vault-home, #btn-open-vault-arena').toggleClass('hidden-element', !showVault);
+    $('#vault-v1-notice').toggleClass('hidden-element', contractSupportsV2Vault);
+    $('#vault-mode-box').toggleClass('hidden-element', !(contractSupportsV2Vault && currentMode === '2p' && isPaidMode));
+    $('#btn-vault-deposit, #btn-vault-withdraw, #btn-vault-authorize-session').prop('disabled', !contractSupportsV2Vault);
+}
+
+function isLocalVaultKeyActiveOnChain() {
+    if (!userWalletAddress || !cachedVaultSession || !cachedVaultSession.active) return false;
+    const localKey = getLocalVaultDelegateWallet(userWalletAddress);
+    if (!localKey) return false;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return localKey.address.toLowerCase() === String(cachedVaultSession.delegate || '').toLowerCase() &&
+        Number(cachedVaultSession.expiresAt || 0) > nowSec + 60;
+}
+
+async function refreshVaultStatus() {
+    if (!userWalletAddress || !web3Provider || !chessContractInstance) {
+        cachedVaultBalanceEth = 0;
+        cachedVaultSession = null;
+        updateVaultAvailabilityUI();
+        return;
+    }
+
+    try {
+        const walletWei = await web3Provider.getBalance(userWalletAddress);
+        const walletFmt = Number(ethers.utils.formatEther(walletWei)).toFixed(4);
+        $('#vault-wallet-bal').text(`${walletFmt} zkLTC`);
+    } catch (_) {}
+
+    try {
+        const [vBalWei, sess] = await Promise.all([
+            chessContractInstance.vaultBalances(userWalletAddress),
+            chessContractInstance.vaultSessions(userWalletAddress)
+        ]);
+        if (!contractSupportsV2Vault && signer) {
+            contractSupportsV2Vault = true;
+            chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
+        } else {
+            contractSupportsV2Vault = true;
+        }
+        contractSupportsExtendedTc = true;
+
+        cachedVaultBalanceEth = Number(ethers.utils.formatEther(vBalWei));
+        const balShort = cachedVaultBalanceEth.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') || '0';
+        $('#vault-escrow-bal').text(`${cachedVaultBalanceEth.toFixed(4)} zkLTC`);
+        $('#vault-bal-pill-home').text(balShort);
+        $('#vault-bal-pill-arena').text(balShort);
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        cachedVaultSession = {
+            delegate: String(sess.delegate || '').toLowerCase(),
+            maxPerMatchEth: Number(ethers.utils.formatEther(sess.maxPerMatchStake || 0)),
+            maxSessionEth: Number(ethers.utils.formatEther(sess.maxSessionSpend || 0)),
+            spentEth: Number(ethers.utils.formatEther(sess.spentAmount || 0)),
+            expiresAt: Number(sess.expiresAt || 0),
+            active: Boolean(sess.active) && Number(sess.expiresAt || 0) > nowSec
+        };
+
+        const localReady = isLocalVaultKeyActiveOnChain();
+        if (localReady) {
+            const remCap = Math.max(0, cachedVaultSession.maxSessionEth - cachedVaultSession.spentEth).toFixed(3);
+            const hrsLeft = Math.max(1, Math.round((cachedVaultSession.expiresAt - nowSec) / 3600));
+            $('#vault-session-badge')
+                .text('⚡ Active (Zero-Popup)')
+                .removeClass('vault-badge-inactive')
+                .addClass('vault-badge-active');
+            $('#vault-session-details').html(
+                `Session key active for this browser tab (~${hrsLeft}h left). Per-match cap: <strong>${cachedVaultSession.maxPerMatchEth} zkLTC</strong> • Remaining spend cap: <strong>${remCap} zkLTC</strong>.`
+            );
+            $('#btn-vault-authorize-session').text('🔄 Rotate 24h Session Key');
+            $('#btn-vault-revoke-session').removeClass('hidden-element');
+        } else if (cachedVaultSession.active) {
+            $('#vault-session-badge')
+                .text('Active on Another Tab')
+                .removeClass('vault-badge-active')
+                .addClass('vault-badge-inactive');
+            $('#vault-session-details').text(
+                'A Vault Session Key is authorized on-chain from another browser tab/session. Click Rotate below to bind a fresh zero-popup key to this tab.'
+            );
+            $('#btn-vault-authorize-session').text('⚡ Rotate Key for This Tab');
+            $('#btn-vault-revoke-session').removeClass('hidden-element');
+        } else {
+            $('#vault-session-badge')
+                .text('Not Authorized')
+                .removeClass('vault-badge-active')
+                .addClass('vault-badge-inactive');
+            $('#vault-session-details').html(
+                'Authorize a 24-hour delegate key stored only in this browser tab\'s <code>sessionStorage</code> to sign instant vault matches, doubling cubes, and EIP-712 settlements without MetaMask popups.'
+            );
+            $('#btn-vault-authorize-session').text('⚡ Authorize 24h Session Key');
+            $('#btn-vault-revoke-session').addClass('hidden-element');
+        }
+    } catch (_) {
+        contractSupportsV2Vault = false;
+    }
+
+    updateVaultAvailabilityUI();
+    forceResetQueueUI();
+}
+
+async function openVaultModal() {
+    if (!userWalletAddress) {
+        showToast("Connect your Web3 wallet first to manage your Session Vault.", "warn");
+        return;
+    }
+    $('#vault-modal').removeClass('hidden-element');
+    await refreshVaultStatus();
+}
+
+async function handleVaultDeposit() {
+    if (!chessContractInstance || !userWalletAddress) return;
+    const amt = normalizeStake($('#vault-deposit-input').val());
+    if (!amt) { showToast("Enter a valid deposit amount.", "error"); return; }
+    try {
+        $('#btn-vault-deposit').prop('disabled', true).text("Depositing...");
+        const tx = await chessContractInstance.depositToVault({ value: ethers.utils.parseEther(amt) });
+        showToast(`Depositing ${amt} zkLTC into Session Vault...`, "info");
+        await tx.wait();
+        showToast(`Deposited ${amt} zkLTC into your Non-Custodial Vault!`, "success");
+        await refreshVaultStatus();
+    } catch (err) {
+        showToast("Vault deposit failed: " + (err.reason || err.message), "error");
+    } finally {
+        $('#btn-vault-deposit').prop('disabled', false).text("Deposit");
+    }
+}
+
+async function handleVaultWithdraw() {
+    if (!chessContractInstance || !userWalletAddress) return;
+    const amt = normalizeStake($('#vault-withdraw-input').val());
+    if (!amt) { showToast("Enter a valid withdrawal amount.", "error"); return; }
+    try {
+        $('#btn-vault-withdraw').prop('disabled', true).text("Withdrawing...");
+        const tx = await chessContractInstance.withdrawFromVault(ethers.utils.parseEther(amt));
+        showToast(`Withdrawing ${amt} zkLTC from Vault to your wallet...`, "info");
+        await tx.wait();
+        showToast(`Withdrew ${amt} zkLTC to your wallet!`, "success");
+        await refreshVaultStatus();
+    } catch (err) {
+        showToast("Vault withdrawal failed: " + (err.reason || err.message), "error");
+    } finally {
+        $('#btn-vault-withdraw').prop('disabled', false).text("Withdraw");
+    }
+}
+
+async function handleAuthorizeVaultSession() {
+    if (!chessContractInstance || !userWalletAddress) return;
+    const maxMatch = normalizeStake($('#vault-max-match-input').val());
+    const maxSpendRaw = Number($('#vault-max-spend-input').val());
+    if (!maxMatch || !isFinite(maxSpendRaw) || maxSpendRaw < Number(maxMatch)) {
+        showToast("Max 24h Session Cap must be >= Max Per-Match Stake.", "error");
+        return;
+    }
+    const maxSpendStr = maxSpendRaw.toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
+    const delegateWallet = ethers.Wallet.createRandom();
+    const expiresAt = Math.floor(Date.now() / 1000) + (24 * 60 * 60);
+
+    try {
+        $('#btn-vault-authorize-session').prop('disabled', true).text("Authorizing On-Chain...");
+        const tx = await chessContractInstance.authorizeVaultSession(
+            delegateWallet.address,
+            ethers.utils.parseEther(maxMatch),
+            ethers.utils.parseEther(maxSpendStr),
+            expiresAt
+        );
+        showToast("Authorizing 24h Zero-Popup Vault Session Key...", "info");
+        await tx.wait();
+        saveLocalVaultDelegateWallet(userWalletAddress, delegateWallet);
+        showToast("⚡ Zero-Popup Session Key active for 24h! Ready for instant Bullet & Blitz wagers.", "success");
+        await refreshVaultStatus();
+    } catch (err) {
+        showToast("Session authorization failed: " + (err.reason || err.message), "error");
+    } finally {
+        $('#btn-vault-authorize-session').prop('disabled', false);
+        await refreshVaultStatus();
+    }
+}
+
+async function handleRevokeVaultSession() {
+    if (!chessContractInstance || !userWalletAddress) return;
+    try {
+        $('#btn-vault-revoke-session').prop('disabled', true).text("Revoking...");
+        const tx = await chessContractInstance.revokeVaultSession();
+        showToast("Revoking Vault Session Key on-chain...", "info");
+        await tx.wait();
+        clearLocalVaultDelegateWallet(userWalletAddress);
+        showToast("Vault Session Key revoked!", "success");
+        await refreshVaultStatus();
+    } catch (err) {
+        showToast("Revoke failed: " + (err.reason || err.message), "error");
+    } finally {
+        $('#btn-vault-revoke-session').prop('disabled', false).text("Revoke Key");
+    }
+}
+
+async function signEip712WithVaultOrWallet(domain, types, value) {
+    // Prefer silent Vault Delegate Key (zero MetaMask popups!)
+    const localVaultKey = getLocalVaultDelegateWallet(userWalletAddress);
+    if (localVaultKey && isLocalVaultKeyActiveOnChain()) {
+        return localVaultKey._signTypedData(domain, types, value);
+    }
+    // Fallback to user's MetaMask wallet signer if no active vault delegate key
+    if (signer && typeof signer._signTypedData === 'function') {
+        return signer._signTypedData(domain, types, value);
+    }
+    throw new Error("No EIP-712 signer available");
+}
+
+function updateDoublingCubeUI() {
+    const showCube = isMatchActive && isVaultMatch && contractSupportsV2Vault && !isSpectator;
+    if (isMatchActive && isVaultMatch && contractSupportsV2Vault) {
+        const ownerTag = cubeOwner === null ? '' : (cubeOwner === myAssignedColor ? ' (You)' : ' (Opp)');
+        $('#cube-multiplier-badge').text(`🎲 ${cubeMultiplier}x${ownerTag}`).removeClass('hidden-element');
+    } else {
+        $('#cube-multiplier-badge').addClass('hidden-element');
+    }
+
+    if (!showCube) {
+        $('#btn-double-cube').addClass('hidden-element').prop('disabled', true);
+        return;
+    }
+
+    const canOfferCube = !gameResultSettled &&
+        isAuthenticated &&
+        !pendingCubeOffer &&
+        !pendingCubeSent &&
+        cubeMultiplier < 8 &&
+        game.history().length >= 4 &&
+        game.turn() === myAssignedColor &&
+        (cubeOwner === null || cubeOwner === myAssignedColor);
+
+    const nextMult = Math.min(8, cubeMultiplier * 2);
+    $('#btn-double-cube')
+        .removeClass('hidden-element')
+        .prop('disabled', !canOfferCube)
+        .text(pendingCubeSent ? `⏳ Cube (${nextMult}x)` : `🎲 Double (${nextMult}x)`);
+}
 
 // ============================================================================
 // 5. BOARD THEMES, DYNAMIC PIECE RENDERER & MATERIAL CALCULATOR
@@ -687,14 +1038,12 @@ function applyPieceTheme(theme) {
     if (board) {
         const activeChess = isAnalysisMode ? analysisGame : game;
         const currentFen = activeChess.fen();
-
         board.clear(false);
         board.position(currentFen, false);
         $('#myBoard img[data-piece]').each(function () {
             const p = $(this).attr('data-piece');
             if (p) $(this).attr('src', getPieceThemeUrl(p));
         });
-
         reapplyBoardHighlights();
     }
 }
@@ -755,17 +1104,11 @@ function updateCapturedPiecesAndMaterial() {
     const userAdv = bottomIsWhite ? diff : -diff;
     const oppAdv = -userAdv;
 
-    if (userAdv > 0) {
-        $('#user-material-diff').text(`+${userAdv}`).removeClass('hidden-element');
-    } else {
-        $('#user-material-diff').addClass('hidden-element');
-    }
+    if (userAdv > 0) $('#user-material-diff').text(`+${userAdv}`).removeClass('hidden-element');
+    else $('#user-material-diff').addClass('hidden-element');
 
-    if (oppAdv > 0) {
-        $('#opponent-material-diff').text(`+${oppAdv}`).removeClass('hidden-element');
-    } else {
-        $('#opponent-material-diff').addClass('hidden-element');
-    }
+    if (oppAdv > 0) $('#opponent-material-diff').text(`+${oppAdv}`).removeClass('hidden-element');
+    else $('#opponent-material-diff').addClass('hidden-element');
 }
 
 // ============================================================================
@@ -805,11 +1148,7 @@ function renderPremoveHighlights() {
         $(`.square-${pm.from}`).addClass('square-premove');
         $(`.square-${pm.to}`).addClass('square-premove');
     });
-    if (pendingPremoves.length > 0) {
-        $('#btn-clear-premove').removeClass('hidden-element');
-    } else {
-        $('#btn-clear-premove').addClass('hidden-element');
-    }
+    $('#btn-clear-premove').toggleClass('hidden-element', pendingPremoves.length === 0);
 }
 
 function clearPendingPremoves() {
@@ -832,9 +1171,7 @@ function updateCheckHighlight() {
             if (piece && piece.type === 'k' && piece.color === turn) {
                 const square = 'abcdefgh'[c] + (8 - r);
                 $(`.square-${square}`).addClass('king-in-check');
-                if (isMate) {
-                    $(`.square-${square}`).addClass('checkmate-king');
-                }
+                if (isMate) $(`.square-${square}`).addClass('checkmate-king');
                 return;
             }
         }
@@ -848,14 +1185,10 @@ function reapplyBoardHighlights() {
     }
     renderPremoveHighlights();
     updateCheckHighlight();
-    if (selectedSquare) {
-        selectSquareAndHighlightTargets(selectedSquare);
-    }
+    if (selectedSquare) selectSquareAndHighlightTargets(selectedSquare);
 }
 
-function flashCheckmatedKing() {
-    updateCheckHighlight();
-}
+function flashCheckmatedKing() { updateCheckHighlight(); }
 
 var pendingPromotion = null;
 function showPromotionSelector(color, callback) {
@@ -956,9 +1289,7 @@ function updateOpeningExplorerBadge(movesArray) {
 function renderLiveMoveNotation() {
     const moves = game.history();
     analysisMovesList = moves.slice();
-    if (!isAnalysisMode) {
-        analysisCurrentIndex = analysisMovesList.length - 1;
-    }
+    if (!isAnalysisMode) analysisCurrentIndex = analysisMovesList.length - 1;
 
     if (moves.length > 0 || isMatchActive || isAnalysisMode) {
         $('#analysis-moves-panel').removeClass('hidden-element');
@@ -979,9 +1310,7 @@ function renderLiveMoveNotation() {
         moveNum++;
     }
 
-    if (logsBox[0] && !isAnalysisMode) {
-        logsBox.scrollTop(logsBox[0].scrollHeight);
-    }
+    if (logsBox[0] && !isAnalysisMode) logsBox.scrollTop(logsBox[0].scrollHeight);
 
     $('.notation-move-cell').off('click').on('click', function () {
         const idx = parseInt($(this).data('idx'), 10);
@@ -1001,30 +1330,23 @@ function displayHistoricalMoveIndex() {
     }
     board.position(analysisGame.fen(), false);
     clearSquareSelection();
-    if (lastMoveObj) {
-        highlightLastMove(lastMoveObj.from, lastMoveObj.to);
-    } else {
-        clearMoveHighlights();
-    }
+    if (lastMoveObj) highlightLastMove(lastMoveObj.from, lastMoveObj.to);
+    else clearMoveHighlights();
     updateCheckHighlight();
     updateCapturedPiecesAndMaterial();
     calculateSimulatedEvaluation(analysisGame.fen());
     updateOpeningExplorerBadge(analysisMovesList.slice(0, analysisCurrentIndex + 1));
 
     $('.notation-move-cell').removeClass('active-move');
-    if (analysisCurrentIndex >= 0) {
-        $(`#move-index-${analysisCurrentIndex}`).addClass('active-move');
-    }
+    if (analysisCurrentIndex >= 0) $(`#move-index-${analysisCurrentIndex}`).addClass('active-move');
 }
 
 // ============================================================================
-// 8. CLOCK ENGINE (LICHESS / CHESS.COM AUTHORITATIVE SYNC + INSTANT FLAG CLAIM)
+// 8. CLOCK ENGINE
 // ============================================================================
 function formatSecondsToDigitalString(totalSeconds) {
     if (totalSeconds <= 0) return "00:00";
-    if (totalSeconds < 10) {
-        return "00:0" + Math.max(0, totalSeconds).toFixed(1);
-    }
+    if (totalSeconds < 10) return "00:0" + Math.max(0, totalSeconds).toFixed(1);
     var whole = Math.ceil(totalSeconds);
     var minutes = Math.floor(whole / 60);
     var seconds = whole % 60;
@@ -1126,7 +1448,7 @@ function runChessClockEngine() {
 }
 
 // ============================================================================
-// 9. BOT WORKER & EVALUATION
+// 9. BOT WORKER & MONOTONIC EVALUATION
 // ============================================================================
 function executeBotTurn() {
     if (game.game_over() || !isMatchActive) return;
@@ -1144,6 +1466,7 @@ botWorker.onmessage = function (e) {
     if (!data) return;
 
     if (data.type === 'EVAL_RESULT') {
+        if (data.reqId && data.reqId !== evalReqCounter) return;
         renderEvalGauge(data.centipawns, data.bestMoveSan);
         return;
     }
@@ -1194,11 +1517,12 @@ function renderEvalGauge(centipawns, bestMoveSan = null) {
 }
 
 function calculateSimulatedEvaluation(targetFen) {
+    evalReqCounter++;
     if (!targetFen || targetFen === 'start') {
         renderEvalGauge(0, null);
         return;
     }
-    botWorker.postMessage({ type: 'EVAL', fen: targetFen });
+    botWorker.postMessage({ type: 'EVAL', fen: targetFen, reqId: evalReqCounter });
 }
 
 // ============================================================================
@@ -1222,6 +1546,9 @@ function saveGameState() {
         gameResultSettled,
         isMatchActive,
         isPaidMode,
+        isVaultMatch,
+        cubeMultiplier,
+        cubeOwner,
         myUsername,
         opponentUsername,
         opponentWallet,
@@ -1243,6 +1570,9 @@ function restoreGameState() {
         activeMatchId = state.activeMatchId;
         myAssignedColor = state.myAssignedColor || 'w';
         isPaidMode = !!state.isPaidMode;
+        isVaultMatch = !!state.isVaultMatch;
+        cubeMultiplier = Number(state.cubeMultiplier || 1);
+        cubeOwner = state.cubeOwner || null;
         userTimeRemaining = state.userTimeRemaining || 180;
         opponentTimeRemaining = state.opponentTimeRemaining || 180;
         gameResultSettled = false;
@@ -1261,11 +1591,8 @@ function restoreGameState() {
         if (state.opponentWallet) opponentWallet = state.opponentWallet;
         if (state.opponentRatings) opponentRatings = state.opponentRatings;
 
-        if (state.pgn) {
-            game.load_pgn(state.pgn);
-        } else if (state.fen) {
-            game.load(state.fen);
-        }
+        if (state.pgn) game.load_pgn(state.pgn);
+        else if (state.fen) game.load(state.fen);
 
         $('#home-view-container').addClass('hidden-element');
         $('#arena-app-wrapper').removeClass('hidden-element');
@@ -1279,6 +1606,7 @@ function restoreGameState() {
         reapplyBoardHighlights();
         renderLiveMoveNotation();
         updateFloatingControls();
+        updateDoublingCubeUI();
         repaintBothClocks();
 
         establishP2PConnection(activeMatchId, true);
@@ -1316,6 +1644,8 @@ function updateLifecycleButtons() {
     $('#btn-takeback')
         .prop('disabled', !canTakeback)
         .text(pendingTakebackSent ? '⏳ Takeback Sent' : '↩️ Takeback');
+
+    updateDoublingCubeUI();
 }
 
 function closeP2PSocketCleanly() {
@@ -1331,7 +1661,7 @@ function closeP2PSocketCleanly() {
 }
 
 // ============================================================================
-// 11. CHALLENGE LINKS (WITH CANCEL/REFUND & CLEAN URL RESTORATION) & SPECTATOR
+// 11. CHALLENGE LINKS & SPECTATOR MODE
 // ============================================================================
 function clearChallengeQueryFromUrl() {
     if (window.location.search.includes('challengeMatchId') || window.location.hash) {
@@ -1352,7 +1682,7 @@ async function createChallengeLink() {
     }
     const tc = getTimeControlValue();
     const tcName = $('#time-control-select').val() || 'blitz';
-    const sidePref = 0; // On-chain createChallenge assigns creator to playerWhite
+    const sidePref = 0;
     const matchId = "0x" + Array.from(crypto.getRandomValues(new Uint8Array(32))).map(b => b.toString(16).padStart(2, '0')).join('');
 
     const ephemeralWallet = ethers.Wallet.createRandom();
@@ -1436,7 +1766,7 @@ async function cancelCreatedChallengeLink() {
 function checkForChallengeLink() {
     const params = new URLSearchParams(window.location.search);
     const challengeMatchId = params.get('challengeMatchId');
-    if (!challengeMatchId || !/^0x[0-9a-fA-F]{64}$/.test(challengeMatchId)) return;
+    if (!challengeMatchId || !/^0x[0-9a-fA-F]{64}$/.test(challengeMatchId)) return false;
 
     activeMatchId = challengeMatchId;
     isPaidMode = params.get('paid') === 'true';
@@ -1469,17 +1799,14 @@ function checkForChallengeLink() {
     updateFloatingControls();
 
     if (isPaidMode) {
-        pendingChallengeInvite = {
-            challengeMatchId,
-            stake,
-            ephemeralPrivateKey
-        };
+        pendingChallengeInvite = { challengeMatchId, stake, ephemeralPrivateKey };
         $('#btn-find-match').text(`ACCEPT CHALLENGE (${stake} zkLTC)`);
     } else {
         myAssignedColor = (sidePref === 0) ? 'b' : 'w';
         establishP2PConnection(challengeMatchId, false);
         $('#match-settings-box').addClass('hidden-element');
     }
+    return true;
 }
 
 async function acceptPendingPaidChallenge() {
@@ -1550,6 +1877,7 @@ function spectateMatchById(matchId) {
         handleStandardP2PMessage(JSON.parse(event.data), false);
     };
 }
+window.spectateMatchById = spectateMatchById;
 
 function enterSpectatorMode() {
     isSpectator = true;
@@ -1577,7 +1905,7 @@ async function detectContractExtendedTimeControls(providerOrContract) {
     try {
         const escrow = providerOrContract.getPendingMatches
             ? providerOrContract
-            : new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, providerOrContract);
+            : new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), providerOrContract);
         await escrow.getPendingMatches(0, 3);
         contractSupportsExtendedTc = true;
     } catch (_) {
@@ -1602,9 +1930,7 @@ async function checkClaimablePayoutBalance(silent = false) {
             if (window.LitSocial && typeof window.LitSocial.setEscrowClaimableBalance === 'function') {
                 window.LitSocial.setEscrowClaimableBalance(formatted);
             }
-            if (!silent) {
-                showToast(`You have ${formatted} zkLTC available to claim from escrow!`, "info");
-            }
+            if (!silent) showToast(`You have ${formatted} zkLTC available to claim from escrow!`, "info");
         } else {
             $('#btn-claim-payout').addClass('hidden-element');
             if (window.LitSocial && typeof window.LitSocial.setEscrowClaimableBalance === 'function') {
@@ -1694,19 +2020,19 @@ async function autoReconnectWallet() {
             const provider = new ethers.providers.Web3Provider(window.ethereum);
             signer = provider.getSigner();
             web3Provider = provider;
-            chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+            chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
 
             const truncated = userWalletAddress.slice(0, 6) + "..." + userWalletAddress.slice(-4);
             $('#wallet-address').text(truncated);
             $('#btn-connect-wallet-landing').text(`❌ DISCONNECT (${truncated})`).addClass('btn-wallet-disconnect');
             $('#btn-connect-wallet-arena').text('Disconnect').addClass('btn-wallet-disconnect');
 
-            // Notify LitSocial immediately so zero-popup social auth runs without waiting for RPC calls
             if (window.LitSocial && typeof window.LitSocial.onWalletChanged === 'function') {
                 window.LitSocial.onWalletChanged(userWalletAddress);
             }
 
             await detectContractExtendedTimeControls(chessContractInstance);
+            await refreshVaultStatus();
             await fetchAndSetUsername();
             await checkClaimablePayoutBalance();
             setupGlobalMatchListener();
@@ -1720,7 +2046,7 @@ async function connectWeb3Wallet() {
         return;
     }
     try {
-        const expectedChainId = '0x' + (4441).toString(16);
+        const expectedChainId = '0x' + ACTIVE_CHAIN_ID.toString(16);
         const currentChainId = await window.ethereum.request({ method: 'eth_chainId' });
         if (currentChainId !== expectedChainId) {
             try {
@@ -1753,7 +2079,7 @@ async function connectWeb3Wallet() {
         const provider = new ethers.providers.Web3Provider(window.ethereum);
         signer = provider.getSigner();
         web3Provider = provider;
-        chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+        chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
 
         await getOrCreateDelegatedSession(userWalletAddress, signer);
 
@@ -1763,12 +2089,13 @@ async function connectWeb3Wallet() {
         $('#btn-connect-wallet-arena').text('Disconnect').addClass('btn-wallet-disconnect');
         $('#btn-find-match').prop('disabled', false);
 
-        showToast(`Connected & session key verified: ${truncated}`, "success");
+        showToast(`Connected & 24h session key verified: ${truncated}`, "success");
         if (window.LitSocial && typeof window.LitSocial.onWalletChanged === 'function') {
             window.LitSocial.onWalletChanged(userWalletAddress);
         }
 
         await detectContractExtendedTimeControls(chessContractInstance);
+        await refreshVaultStatus();
         await fetchAndSetUsername();
         await checkClaimablePayoutBalance();
         setupGlobalMatchListener();
@@ -1778,13 +2105,20 @@ async function connectWeb3Wallet() {
 }
 
 function disconnectWeb3Wallet() {
+    if (userWalletAddress) {
+        try { sessionStorage.removeItem(SESSION_DELEGATE_PREFIX + userWalletAddress.toLowerCase()); } catch (_) {}
+        clearLocalVaultDelegateWallet(userWalletAddress);
+    }
     userWalletAddress = null;
     signer = null;
     web3Provider = null;
     chessContractInstance = null;
     authSignature = null;
+    cachedVaultBalanceEth = 0;
+    cachedVaultSession = null;
     myUsername = guestIdentity.guestName;
     updateProfileRatingsDisplay();
+    updateVaultAvailabilityUI();
     $('#wallet-address').text('Not Connected');
     $('#btn-claim-payout').addClass('hidden-element');
     $('#btn-connect-wallet-landing').text('🔗 CONNECT WALLET').removeClass('btn-wallet-disconnect');
@@ -1792,13 +2126,13 @@ function disconnectWeb3Wallet() {
     if (window.LitSocial && typeof window.LitSocial.onWalletChanged === 'function') {
         window.LitSocial.onWalletChanged(null);
     }
-    showToast("Wallet disconnected.", "info");
+    showToast("Wallet disconnected and session keys cleared.", "info");
 }
 
 // ============================================================================
-// 13. MATCHMAKING & DEDUPLICATED PAIRING COORDINATION
+// 13. MATCHMAKING: INSTANT SESSION VAULT, ESCROW QUEUE, FREE & TOURNAMENTS
 // ============================================================================
-function connectToMatchedRoom(matchId, white, black) {
+function connectToMatchedRoom(matchId, white, black, fromVault = false) {
     if (!matchId || !userWalletAddress) return false;
     if (completedMatches.has(matchId)) return false;
 
@@ -1819,8 +2153,12 @@ function connectToMatchedRoom(matchId, white, black) {
     myAssignedColor = (safeWhite === safeUser) ? 'w' : 'b';
     opponentWallet = (safeWhite === safeUser) ? safeBlack : safeWhite;
     isInQueue = false;
+    isQueuedInVault = false;
     activeMatchId = matchId;
     isPaidMode = true;
+    isVaultMatch = !!fromVault;
+    cubeMultiplier = 1;
+    cubeOwner = null;
     isSpectator = false;
     isReplayMode = false;
 
@@ -1836,22 +2174,29 @@ function connectToMatchedRoom(matchId, white, black) {
 
 function setupGlobalMatchListener() {
     if (globalMatchStartedListener || !web3Provider) return;
-    const escrow = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, web3Provider);
+    const escrow = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), web3Provider);
 
     globalMatchStartedListener = (matchId, white, black) => {
-        connectToMatchedRoom(matchId, white, black);
+        connectToMatchedRoom(matchId, white, black, false);
     };
 
-    escrow.on("MatchStarted", globalMatchStartedListener);
+    try {
+        escrow.on("MatchStarted(bytes32,address,address)", globalMatchStartedListener);
+    } catch (_) {}
+    try {
+        escrow.on("MatchStarted(bytes32,address,address,uint256,uint256,bool)", (matchId, white, black, _ww, _wb, fromVault) => {
+            connectToMatchedRoom(matchId, white, black, !!fromVault);
+        });
+    } catch (_) {}
 }
 
 function startQueuePolling() {
     if (queuePollingInterval) clearInterval(queuePollingInterval);
     if (!web3Provider) return;
-    const escrow = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, web3Provider);
+    const escrow = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), web3Provider);
 
     queuePollingInterval = setInterval(async () => {
-        if (!isInQueue || activeMatchId || !userWalletAddress) {
+        if (!isInQueue || isQueuedInVault || activeMatchId || !userWalletAddress) {
             clearInterval(queuePollingInterval);
             return;
         }
@@ -1878,14 +2223,148 @@ function startQueuePolling() {
                     const matchId = args.matchId || args[0];
                     const white = args.white || args[1];
                     const black = args.black || args[2];
-
-                    if (connectToMatchedRoom(matchId, white, black)) {
-                        return;
-                    }
+                    if (connectToMatchedRoom(matchId, white, black, !!args.fromVault)) return;
                 }
             }
         } catch (_) {}
     }, 3500);
+}
+
+// Instant Zero-Popup Session Vault Matchmaking (V2)
+async function initiateVaultMatchmaking(stake, timeControlName, sidePref) {
+    if (!userWalletAddress || !signer) {
+        showToast("Connect your Web3 wallet first.", "warn");
+        return;
+    }
+    stake = normalizeStake(stake);
+    if (!stake) { showToast("Invalid wager amount.", "error"); return; }
+
+    await refreshVaultStatus();
+    if (!contractSupportsV2Vault) {
+        showToast("Session Vault requires LitChessEscrowV2 deployment.", "warn");
+        return;
+    }
+    if (cachedVaultBalanceEth < Number(stake)) {
+        showToast(`Deposit at least ${stake} zkLTC into your Session Vault first.`, "warn");
+        openVaultModal();
+        return;
+    }
+    if (!isLocalVaultKeyActiveOnChain()) {
+        showToast("Authorize your 24h Zero-Popup Vault Session Key first.", "warn");
+        openVaultModal();
+        return;
+    }
+
+    const asymmetricOdds = $('#toggle-elo-odds').is(':checked');
+    isPaidMode = true;
+    isInQueue = true;
+    isQueuedInVault = true;
+    queuedStake = stake;
+
+    $('#btn-find-match').addClass('hidden-element');
+    $('#btn-cancel-queue').removeClass('hidden-element').text("Cancel Instant Vault Queue");
+    appendSystemMessage(`⚡ Joining Instant Session Vault queue (${stake} zkLTC${asymmetricOdds ? ', Elo Odds ON' : ''})...`, false);
+
+    closeP2PSocketCleanly();
+    p2pSocket = new WebSocket(WS_URL);
+    attachP2PAutoReconnect(p2pSocket);
+
+    let vaultQueueSent = false;
+    const sendVaultQueue = () => {
+        if (vaultQueueSent || !p2pSocket || p2pSocket.readyState !== WebSocket.OPEN) return;
+        vaultQueueSent = true;
+        p2pSocket.send(JSON.stringify({
+            type: 'QUEUE_VAULT_MATCH',
+            stake,
+            timeControl: timeControlName,
+            sidePref,
+            asymmetricOdds
+        }));
+    };
+
+    p2pSocket.onmessage = async function (event) {
+        try {
+            const data = JSON.parse(event.data);
+            if (data.type === 'SOCIAL_HELLO' && !vaultQueueSent) {
+                const ok = await authenticateSocketForRatedIdentity(p2pSocket, data.nonce);
+                if (!ok) {
+                    showToast("Wallet session authentication required.", "error");
+                    forceResetQueueUI();
+                }
+                return;
+            }
+            if (data.type === 'SOCIAL_AUTH_OK' && !vaultQueueSent) {
+                sendVaultQueue();
+                return;
+            }
+            if (data.type === 'QUEUED_VAULT_MATCH') {
+                showToast(`⚡ Queued in Instant Vault (${data.stake} zkLTC) — zero popups!`, "info", 3000);
+                return;
+            }
+            if (data.type === 'VAULT_MATCH_SIGN_REQUEST') {
+                appendSystemMessage("🔐 Opponent matched! Co-signing EIP-712 Vault Agreement silently...", false);
+                try {
+                    const sig = await signEip712WithVaultOrWallet(data.domain, data.types, data.value);
+                    if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
+                        p2pSocket.send(JSON.stringify({
+                            type: 'VAULT_MATCH_SIG',
+                            matchId: data.matchId,
+                            signature: sig
+                        }));
+                    }
+                } catch (err) {
+                    showToast("Vault agreement signing failed: " + err.message, "error");
+                    forceResetQueueUI();
+                }
+                return;
+            }
+            if (data.type === 'VAULT_MATCH_STARTED') {
+                isInQueue = false;
+                isQueuedInVault = false;
+                isPaidMode = true;
+                isVaultMatch = true;
+                cubeMultiplier = Number(data.cubeMultiplier || 1);
+                cubeOwner = null;
+                myAssignedColor = data.color || 'w';
+                activeMatchId = data.matchId;
+                p2pSocket._matchId = activeMatchId;
+                opponentWallet = data.opponentWallet || null;
+                opponentUsername = data.opponentName || 'Opponent';
+
+                if (data.timeControl && timeControlLimits[data.timeControl]) {
+                    $('#time-control-select').val(data.timeControl);
+                    resetClocksToSelectedFormat();
+                }
+                $('#btn-cancel-queue').addClass('hidden-element');
+                $('#btn-find-match').removeClass('hidden-element').prop('disabled', true).text("Match in Progress");
+
+                const oddsNote = (data.wagerWhiteEth !== data.wagerBlackEth)
+                    ? ` (Elo Odds: White ${data.wagerWhiteEth} vs Black ${data.wagerBlackEth} zkLTC)`
+                    : ` (${data.wagerWhiteEth} zkLTC)`;
+                showToast(`⚡ Instant Vault Match live${oddsNote}!`, "success");
+                refreshVaultStatus();
+
+                p2pSocket.send(JSON.stringify({
+                    type: 'JOIN_ROOM',
+                    matchId: activeMatchId,
+                    color: myAssignedColor,
+                    isPaidMode: true,
+                    wallet: userWalletAddress,
+                    guestId: myGuestId,
+                    timeControlVal: getTimeControlValue(),
+                    timeControlName: data.timeControl || timeControlName,
+                    username: myUsername
+                }));
+                return;
+            }
+            handleStandardP2PMessage(data);
+        } catch (_) {}
+    };
+
+    p2pSocket.onerror = function () {
+        showToast("Vault matchmaking socket error.", "error");
+        forceResetQueueUI();
+    };
 }
 
 async function initiateChainMatchmaking(stake, tcValue, sidePref) {
@@ -1894,11 +2373,14 @@ async function initiateChainMatchmaking(stake, tcValue, sidePref) {
         return;
     }
 
-    stake = normalizeStake(stake);
-    if (!stake) {
-        showToast("Invalid wager amount.", "error");
+    const selectedTcName = $('#time-control-select').val() || 'blitz';
+    if (!contractSupportsExtendedTc && (selectedTcName === 'blitz3_2' || selectedTcName === 'blitz5')) {
+        showToast("Staked public queue on V1 supports 1+0 Bullet, 3+0 Blitz, and 10+0 Rapid. Deploy V2 or select 3+0 Blitz.", "warn", 5500);
         return;
     }
+
+    stake = normalizeStake(stake);
+    if (!stake) { showToast("Invalid wager amount.", "error"); return; }
 
     $('#btn-find-match').prop('disabled', true).text("Confirming in Wallet...");
     setupGlobalMatchListener();
@@ -1906,7 +2388,7 @@ async function initiateChainMatchmaking(stake, tcValue, sidePref) {
     try {
         await getOrCreateDelegatedSession(userWalletAddress, signer);
 
-        const escrow = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+        const escrow = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
         const stakeWei = ethers.utils.parseEther(stake.toString());
 
         const tx = await escrow.queueForMatch(stakeWei, tcValue, sidePref, { value: stakeWei });
@@ -1920,20 +2402,14 @@ async function initiateChainMatchmaking(stake, tcValue, sidePref) {
             for (let log of receipt.logs) {
                 try {
                     const parsed = escrow.interface.parseLog(log);
-                    if (parsed && parsed.name === 'MatchStarted') {
-                        matchEvent = parsed;
-                        break;
-                    }
+                    if (parsed && parsed.name === 'MatchStarted') { matchEvent = parsed; break; }
                 } catch (_) {}
             }
         }
 
         if (matchEvent) {
             const args = matchEvent.args || {};
-            const matchId = args.matchId || args[0];
-            const white = args.white || args[1];
-            const black = args.black || args[2];
-            connectToMatchedRoom(matchId, white, black);
+            connectToMatchedRoom(args.matchId || args[0], args.white || args[1], args.black || args[2], !!args.fromVault);
             return;
         }
 
@@ -1941,9 +2417,10 @@ async function initiateChainMatchmaking(stake, tcValue, sidePref) {
         queuedStake = stake;
         queuedTc = tcValue;
         isInQueue = true;
+        isQueuedInVault = false;
         isPaidMode = true;
         $('#btn-find-match').addClass('hidden-element');
-        $('#btn-cancel-queue').removeClass('hidden-element');
+        $('#btn-cancel-queue').removeClass('hidden-element').text("Cancel Queue & Refund");
         saveGameState();
         startQueuePolling();
 
@@ -1976,9 +2453,31 @@ function attachP2PAutoReconnect(sockRef) {
     };
 }
 
+async function authenticateSocketForRatedIdentity(sockRef, nonce) {
+    if (!sockRef || sockRef.readyState !== WebSocket.OPEN || !userWalletAddress || !nonce) return false;
+    const cleanWallet = userWalletAddress.toLowerCase();
+    const expectedMsg = `LITCHESS_SOCIAL_${cleanWallet}_${nonce}`;
+    const delegateBundle = getCachedDelegatedSession(cleanWallet) || (signer ? await getOrCreateDelegatedSession(cleanWallet, signer) : null);
+    if (delegateBundle && delegateBundle.delegateWallet) {
+        const sig = await delegateBundle.delegateWallet.signMessage(expectedMsg);
+        sockRef.send(JSON.stringify({
+            type: 'AUTH_SOCIAL',
+            wallet: cleanWallet,
+            signature: sig,
+            delegateAddress: delegateBundle.delegateAddress,
+            delegateSignature: delegateBundle.delegateSignature,
+            delegateExpiresAt: delegateBundle.delegateExpiresAt
+        }));
+        return true;
+    }
+    return false;
+}
+
 function initiateFreeMatchmaking(overrideSidePref = null) {
     isPaidMode = false;
+    isVaultMatch = false;
     isInQueue = true;
+    isQueuedInVault = false;
     const prefToUse = (overrideSidePref !== null && overrideSidePref !== undefined) ? overrideSidePref : getSidePreferenceValue();
     const selectedTc = $('#time-control-select').val() || 'blitz';
     $('#btn-find-match').addClass('hidden-element');
@@ -1989,7 +2488,10 @@ function initiateFreeMatchmaking(overrideSidePref = null) {
     p2pSocket = new WebSocket(WS_URL);
     attachP2PAutoReconnect(p2pSocket);
 
-    p2pSocket.onopen = function () {
+    let queuedSent = false;
+    const sendFreeQueue = () => {
+        if (queuedSent || !p2pSocket || p2pSocket.readyState !== WebSocket.OPEN) return;
+        queuedSent = true;
         p2pSocket.send(JSON.stringify({
             type: 'QUEUE_FREE_MATCH',
             wallet: userWalletAddress || null,
@@ -2000,14 +2502,19 @@ function initiateFreeMatchmaking(overrideSidePref = null) {
         }));
     };
 
-    p2pSocket.onmessage = function (event) {
+    p2pSocket.onopen = function () { if (!userWalletAddress) sendFreeQueue(); };
+
+    p2pSocket.onmessage = async function (event) {
         try {
             const data = JSON.parse(event.data);
+            if (data.type === 'SOCIAL_HELLO' && userWalletAddress && !queuedSent) {
+                const ok = await authenticateSocketForRatedIdentity(p2pSocket, data.nonce);
+                if (!ok) sendFreeQueue();
+                return;
+            }
+            if (data.type === 'SOCIAL_AUTH_OK' && !queuedSent) { sendFreeQueue(); return; }
             if (data.type === 'QUEUED_FREE_MATCH') {
-                if (!userWalletAddress && data.username) {
-                    myUsername = data.username;
-                    updateProfileRatingsDisplay();
-                }
+                if (!userWalletAddress && data.username) { myUsername = data.username; updateProfileRatingsDisplay(); }
                 showToast("Joined Free Match queue. Waiting for opponent...", "info", 2500);
                 return;
             }
@@ -2067,7 +2574,8 @@ async function initiateTournamentJoin() {
         }
         try {
             $('#btn-find-match').prop('disabled', true).text("Joining On-Chain Tourney...");
-            const escrow = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+            await getOrCreateDelegatedSession(userWalletAddress, signer);
+            const escrow = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
             const tourneyBytes32 = ethers.utils.id(rawId);
             const info = await escrow.tournaments(tourneyBytes32);
             const alreadyParticipant = await escrow.tournamentParticipants(tourneyBytes32, userWalletAddress);
@@ -2086,7 +2594,7 @@ async function initiateTournamentJoin() {
                 showToast("On-chain tournament deposit already verified!", "info");
             }
         } catch (err) {
-            showToast("On-chain tournament entry failed or was rejected: " + (err.reason || err.message || ""), "error");
+            showToast("On-chain tournament entry failed: " + (err.reason || err.message || ""), "error");
             $('#btn-find-match').prop('disabled', false).text("JOIN TOURNAMENT");
             return;
         } finally {
@@ -2106,45 +2614,56 @@ async function initiateTournamentJoin() {
         isPaid: isPaidMode
     });
 
-    if (!p2pSocket || p2pSocket.readyState !== WebSocket.OPEN) {
-        closeP2PSocketCleanly();
-        p2pSocket = new WebSocket(WS_URL);
-        attachP2PAutoReconnect(p2pSocket);
-        p2pSocket.onopen = () => p2pSocket.send(tourneyPayload);
-        p2pSocket.onmessage = (ev) => {
-            const d = JSON.parse(ev.data);
-            if (d.type === 'FREE_MATCH_FOUND') {
-                myAssignedColor = d.color;
-                isMatchActive = true;
-                activeMatchId = d.matchId;
-                p2pSocket._matchId = activeMatchId;
-                isAuthenticated = true;
-                if (d.timeControl && timeControlLimits[d.timeControl]) {
-                    $('#time-control-select').val(d.timeControl);
-                    resetClocksToSelectedFormat();
-                }
-                if (!userWalletAddress && d.myName) myUsername = d.myName;
-                if (d.opponentName) opponentUsername = d.opponentName;
-                updateProfileRatingsDisplay();
-                board.orientation(myAssignedColor === 'w' ? 'white' : 'black');
-                reapplyBoardHighlights();
-                p2pSocket.send(JSON.stringify({
-                    type: 'JOIN_ROOM',
-                    matchId: activeMatchId,
-                    color: myAssignedColor,
-                    isPaidMode: false,
-                    timeControlName: d.timeControl || selectedTc,
-                    wallet: userWalletAddress || null,
-                    guestId: myGuestId,
-                    username: myUsername
-                }));
-            } else {
-                handleStandardP2PMessage(d);
-            }
-        };
-    } else {
+    closeP2PSocketCleanly();
+    p2pSocket = new WebSocket(WS_URL);
+    attachP2PAutoReconnect(p2pSocket);
+
+    let tourneyJoinSent = false;
+    const sendTourneyJoin = () => {
+        if (tourneyJoinSent || !p2pSocket || p2pSocket.readyState !== WebSocket.OPEN) return;
+        tourneyJoinSent = true;
         p2pSocket.send(tourneyPayload);
-    }
+    };
+
+    p2pSocket.onopen = () => { if (!userWalletAddress) sendTourneyJoin(); };
+
+    p2pSocket.onmessage = async (ev) => {
+        const d = JSON.parse(ev.data);
+        if (d.type === 'SOCIAL_HELLO' && userWalletAddress && !tourneyJoinSent) {
+            const ok = await authenticateSocketForRatedIdentity(p2pSocket, d.nonce);
+            if (!ok) sendTourneyJoin();
+            return;
+        }
+        if (d.type === 'SOCIAL_AUTH_OK' && !tourneyJoinSent) { sendTourneyJoin(); return; }
+        if (d.type === 'FREE_MATCH_FOUND') {
+            myAssignedColor = d.color;
+            isMatchActive = true;
+            activeMatchId = d.matchId;
+            p2pSocket._matchId = activeMatchId;
+            isAuthenticated = true;
+            if (d.timeControl && timeControlLimits[d.timeControl]) {
+                $('#time-control-select').val(d.timeControl);
+                resetClocksToSelectedFormat();
+            }
+            if (!userWalletAddress && d.myName) myUsername = d.myName;
+            if (d.opponentName) opponentUsername = d.opponentName;
+            updateProfileRatingsDisplay();
+            board.orientation(myAssignedColor === 'w' ? 'white' : 'black');
+            reapplyBoardHighlights();
+            p2pSocket.send(JSON.stringify({
+                type: 'JOIN_ROOM',
+                matchId: activeMatchId,
+                color: myAssignedColor,
+                isPaidMode: false,
+                timeControlName: d.timeControl || selectedTc,
+                wallet: userWalletAddress || null,
+                guestId: myGuestId,
+                username: myUsername
+            }));
+        } else {
+            handleStandardP2PMessage(d);
+        }
+    };
     showToast(`Entered Tournament "${rawId}"!`, "success");
 }
 
@@ -2163,7 +2682,10 @@ function establishP2PConnection(matchId, isRestored = false, forceReconnect = fa
     p2pSocket._matchId = matchId;
     attachP2PAutoReconnect(p2pSocket);
 
-    p2pSocket.onopen = function () {
+    let joinRoomSent = false;
+    const sendJoinRoom = () => {
+        if (joinRoomSent || !p2pSocket || p2pSocket.readyState !== WebSocket.OPEN) return;
+        joinRoomSent = true;
         p2pSocket.send(JSON.stringify({
             type: 'JOIN_ROOM',
             matchId: matchId,
@@ -2176,11 +2698,24 @@ function establishP2PConnection(matchId, isRestored = false, forceReconnect = fa
             username: myUsername
         }));
     };
+
+    p2pSocket.onopen = function () {
+        if (isPaidMode || !userWalletAddress) sendJoinRoom();
+    };
     p2pSocket.onerror = function () {
         showToast("WebSocket link interrupted. Reconnecting...", "warn");
     };
-    p2pSocket.onmessage = function (event) {
-        handleStandardP2PMessage(JSON.parse(event.data), isRestored);
+    p2pSocket.onmessage = async function (event) {
+        const data = JSON.parse(event.data);
+        if (!isPaidMode && userWalletAddress && !joinRoomSent) {
+            if (data.type === 'SOCIAL_HELLO') {
+                const ok = await authenticateSocketForRatedIdentity(p2pSocket, data.nonce);
+                if (!ok) sendJoinRoom();
+                return;
+            }
+            if (data.type === 'SOCIAL_AUTH_OK') { sendJoinRoom(); return; }
+        }
+        handleStandardP2PMessage(data, isRestored);
     };
 }
 
@@ -2195,16 +2730,10 @@ function requestMatchAbort() {
                 : "🛑 Aborting match...",
             false
         );
-        p2pSocket.send(JSON.stringify({
-            type: 'ABORT_MATCH',
-            sessionId: mySessionId,
-            isPaidMode: isPaidMode
-        }));
+        p2pSocket.send(JSON.stringify({ type: 'ABORT_MATCH', sessionId: mySessionId, isPaidMode }));
         if (abortFallbackTimer) clearTimeout(abortFallbackTimer);
         abortFallbackTimer = setTimeout(() => {
-            if (activeMatchId && !gameResultSettled) {
-                resetMatchEnvironment();
-            }
+            if (activeMatchId && !gameResultSettled) resetMatchEnvironment();
         }, isPaidMode ? 25000 : 3000);
     } else {
         resetMatchEnvironment();
@@ -2212,30 +2741,130 @@ function requestMatchAbort() {
 }
 
 // ============================================================================
-// 14. P2P MESSAGE HANDLER
+// 14. P2P MESSAGE HANDLER (INCLUDING DOUBLING CUBE & EIP-712 CO-SIGNING)
 // ============================================================================
 function handleStandardP2PMessage(data, isRestored = false) {
     if (!data || !data.type) return;
 
-    if (data.type === 'SOCIAL_HELLO' || data.type === 'LOBBY_TELEMETRY') return;
+    if (data.type === 'SOCIAL_HELLO' || data.type === 'SOCIAL_AUTH_OK' || data.type === 'FRIENDS_SYNC' || data.type === 'LOBBY_TELEMETRY') return;
 
     if (data.type === 'ERROR') {
         appendSystemMessage("⚠️ " + data.reason, true);
         showToast(data.reason, "error");
+        if (isQueuedInVault) forceResetQueueUI();
+        return;
+    }
+
+    if (data.type === 'SETTLEMENT_SIGN_REQUEST') {
+        if (isSpectator) return;
+        $('#tx-status-badge').text('🔐 Co-Signing EIP-712...').removeClass('hidden-element');
+        (async () => {
+            try {
+                const sig = await signEip712WithVaultOrWallet(data.domain, data.types, data.value);
+                if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
+                    p2pSocket.send(JSON.stringify({
+                        type: 'SETTLEMENT_SIG',
+                        matchId: data.matchId,
+                        signature: sig
+                    }));
+                }
+            } catch (_) {}
+        })();
+        return;
+    }
+
+    if (data.type === 'CUBE_OFFER_SENT') {
+        pendingCubeSent = true;
+        updateDoublingCubeUI();
+        showToast(`🎲 Doubling Cube (${data.nextMultiplier}x) proposed to opponent!`, "info");
+        return;
+    }
+
+    if (data.type === 'CUBE_OFFER' && data.fromClientId !== mySessionId) {
+        pendingCubeOffer = true;
+        $('#cube-offer-title').text(`🎲 ${data.fromName || 'Opponent'} offered the Doubling Cube (${data.nextMultiplier}x)!`);
+        $('#cube-offer-sub').text(`Accept to double stakes from your Vault (${data.newWhiteEth} / ${data.newBlackEth} zkLTC) & own the cube, or Drop to concede at ${data.currentMultiplier}x.`);
+        $('#btn-accept-cube').text(`🎲 Accept (${data.nextMultiplier}x)`);
+        $('#btn-drop-cube').text(`🏳️ Drop (Resign ${data.currentMultiplier}x)`);
+        $('#cube-offer-prompt').removeClass('hidden-element');
+        appendSystemMessage(`🎲 ${data.fromName || 'Opponent'} offered the Doubling Cube (${data.nextMultiplier}x)!`, false);
+        updateDoublingCubeUI();
+        EventBus.emit('notification');
+        return;
+    }
+
+    if (data.type === 'CUBE_SIGN_REQUEST') {
+        if (isSpectator) return;
+        $('#cube-offer-prompt').addClass('hidden-element');
+        $('#tx-status-badge').text(`🎲 Locking ${data.value.newMultiplier}x Cube...`).removeClass('hidden-element');
+        (async () => {
+            try {
+                const sig = await signEip712WithVaultOrWallet(data.domain, data.types, data.value);
+                if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
+                    p2pSocket.send(JSON.stringify({ type: 'CUBE_SIG', signature: sig }));
+                }
+            } catch (err) {
+                showToast("Doubling Cube EIP-712 signing failed.", "error");
+            }
+        })();
+        return;
+    }
+
+    if (data.type === 'CUBE_ESCALATED') {
+        pendingCubeOffer = false;
+        pendingCubeSent = false;
+        $('#cube-offer-prompt').addClass('hidden-element');
+        cubeMultiplier = Number(data.cubeMultiplier || cubeMultiplier);
+        cubeOwner = data.cubeOwner || null;
+        $('#tx-status-badge').text(`🎲 ${cubeMultiplier}x Cube Locked`).removeClass('hidden-element');
+        updateDoublingCubeUI();
+        saveGameState();
+        refreshVaultStatus();
+        appendSystemMessage(`🎲 DOUBLING CUBE ACCEPTED! Stakes escalated to ${cubeMultiplier}x (${data.wagerWhiteEth} / ${data.wagerBlackEth} zkLTC)!`, false);
+        showToast(`🎲 Stakes doubled to ${cubeMultiplier}x!`, "success");
+        EventBus.emit('promotion');
+        return;
+    }
+
+    if (data.type === 'CUBE_DROPPED') {
+        pendingCubeOffer = false;
+        pendingCubeSent = false;
+        $('#cube-offer-prompt').addClass('hidden-element');
+        if (!gameResultSettled && isMatchActive) {
+            if (isSpectator) {
+                handleMatchCompletion(data.winnerColor === 'w' ? 'white_win' : 'black_win', 'cube_drop');
+            } else {
+                const iWon = data.winnerColor === myAssignedColor;
+                appendSystemMessage(iWon ? "🎲 Opponent dropped the Doubling Cube — You win at current stakes!" : "🏳️ You dropped the Doubling Cube.", !iWon);
+                handleMatchCompletion(iWon ? 'win' : 'loss', 'cube_drop');
+            }
+        }
+        return;
+    }
+
+    if (data.type === 'CUBE_CANCELLED') {
+        pendingCubeOffer = false;
+        pendingCubeSent = false;
+        $('#cube-offer-prompt').addClass('hidden-element');
+        updateDoublingCubeUI();
+        showToast(data.reason || "Doubling Cube cancelled.", "warn");
         return;
     }
 
     if (data.type === 'TX_SUBMITTED') {
-        $('#tx-status-badge').text(`⛓️ ${data.action === 'ABORT' ? 'Refunding' : 'Settling'} (${data.txHash.slice(0, 8)}...)`).removeClass('hidden-element');
-        appendSystemMessage(`⛓️ Oracle submitted on-chain ${data.action.toLowerCase()} tx: ${data.txHash}`, false);
+        const prefix = data.zeroTrust ? '🔐 Zero-Trust Settling' : (data.action === 'ABORT' ? '⛓️ Refunding' : '⛓️ Settling');
+        $('#tx-status-badge').text(`${prefix} (${data.txHash.slice(0, 8)}...)`).removeClass('hidden-element');
+        appendSystemMessage(`${prefix} on-chain tx: ${data.txHash}`, false);
         return;
     }
 
     if (data.type === 'TX_SETTLED') {
-        $('#tx-status-badge').text(`✅ Settled On-Chain`).removeClass('hidden-element');
-        appendSystemMessage(`✅ Escrow payout confirmed: ${data.txHash}`, false);
-        showToast("On-chain payout confirmed!", "success");
+        const badgeText = data.zeroTrust ? '🔐 Zero-Trust Settled' : '✅ Settled On-Chain';
+        $('#tx-status-badge').text(badgeText).removeClass('hidden-element');
+        appendSystemMessage(`${badgeText}: ${data.txHash}`, false);
+        showToast(data.zeroTrust ? "🔐 Zero-Trust EIP-712 co-signed payout confirmed!" : "On-chain payout confirmed!", "success");
         checkClaimablePayoutBalance();
+        refreshVaultStatus();
         return;
     }
 
@@ -2249,17 +2878,15 @@ function handleStandardP2PMessage(data, isRestored = false) {
     }
 
     if (data.type === 'MATCH_ABORTED') {
-        if (abortFallbackTimer) {
-            clearTimeout(abortFallbackTimer);
-            abortFallbackTimer = null;
-        }
+        if (abortFallbackTimer) { clearTimeout(abortFallbackTimer); abortFallbackTimer = null; }
         if (activeMatchId) completedMatches.add(activeMatchId);
         const msg = isPaidMode
-            ? `🛑 Match aborted. Full stake refunded on-chain${data.txHash ? ' (' + data.txHash.slice(0, 10) + '...)' : ''}!`
+            ? `🛑 Match aborted. Full stake refunded${isVaultMatch ? ' to your Vault' : ' on-chain'}${data.txHash ? ' (' + data.txHash.slice(0, 10) + '...)' : ''}!`
             : "🛑 Match aborted.";
         appendSystemMessage(msg, false);
         showToast(msg, "info", 5000);
         checkClaimablePayoutBalance();
+        refreshVaultStatus();
         resetMatchEnvironment();
         return;
     }
@@ -2271,9 +2898,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
     }
 
     if (data.type === 'RECEIVE_SPECTATOR_CHAT') {
-        if (data.fromClientId !== mySessionId) {
-            appendSpectatorMessage(data.sender, data.text);
-        }
+        if (data.fromClientId !== mySessionId) appendSpectatorMessage(data.sender, data.text);
         return;
     }
 
@@ -2291,9 +2916,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
     }
 
     if (data.type === 'CLOCK_SYNC') {
-        if (isMatchActive && !gameResultSettled) {
-            syncClocksFromServerPayload(data);
-        }
+        if (isMatchActive && !gameResultSettled) syncClocksFromServerPayload(data);
         return;
     }
 
@@ -2310,11 +2933,10 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 $('#opponent-clock').text('00:00').addClass('clock-flagged').removeClass('clock-running');
             }
         }
-
         if (data.winnerColor) {
             if (isSpectator) {
                 appendSystemMessage(`⏱️ Flagged! ${data.winnerColor === 'w' ? 'White' : 'Black'} wins on time.`, false);
-                handleMatchCompletion('draw', 'timeout');
+                handleMatchCompletion(data.winnerColor === 'w' ? 'white_win' : 'black_win', 'timeout');
             } else {
                 const iWon = data.winnerColor === myAssignedColor;
                 appendSystemMessage(iWon ? "⏱️ Opponent ran out of time! You win!" : "⏱️ Your clock flagged! Time out.", !iWon);
@@ -2391,9 +3013,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
 
         if (Array.isArray(data.moves)) {
             game.reset();
-            for (const m of data.moves) {
-                game.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
-            }
+            for (const m of data.moves) game.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
             board.position(game.fen(), false);
             if (data.moves.length > 0) {
                 const lm = game.history({ verbose: true }).pop();
@@ -2407,8 +3027,8 @@ function handleStandardP2PMessage(data, isRestored = false) {
         updateCheckHighlight();
         updateCapturedPiecesAndMaterial();
         renderLiveMoveNotation();
-        if (game.history().length < 2) startInitialAbortTimer();
-        else clearTimeout(openingMoveTimer);
+        if (game.history().length < 2) startOpeningCountdownDisplay();
+        else stopOpeningCountdownDisplay();
         runChessClockEngine();
         updateLifecycleButtons();
         updateTurnStatusDisplay();
@@ -2423,11 +3043,9 @@ function handleStandardP2PMessage(data, isRestored = false) {
         case 'ROOM_JOINED':
             mySessionId = data.sessionId;
             if (data.color && !isSpectator) myAssignedColor = data.color;
+            if (data.fundedFromVault) isVaultMatch = true;
             if (!userWalletAddress && data.username && !isSpectator) myUsername = data.username;
-            if (opponentDisconnectTimer) {
-                clearInterval(opponentDisconnectTimer);
-                opponentDisconnectTimer = null;
-            }
+            if (opponentDisconnectTimer) { clearInterval(opponentDisconnectTimer); opponentDisconnectTimer = null; }
             isSpectator = false;
             isReplayMode = false;
             isAnalysisMode = false;
@@ -2450,9 +3068,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 if (data.nonce && !isAuthenticated) {
                     (async () => {
                         try {
-                            if (!userWalletAddress || !signer) {
-                                await autoReconnectWallet();
-                            }
+                            if (!userWalletAddress || !signer) await autoReconnectWallet();
                             if (!userWalletAddress) return;
                             const cleanWallet = userWalletAddress.toLowerCase();
                             const expectedMessage = `LITCHESS_AUTH_${cleanWallet}_${data.nonce}`;
@@ -2468,6 +3084,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
                                         signature: authSignature,
                                         delegateAddress: delegateBundle.delegateAddress,
                                         delegateSignature: delegateBundle.delegateSignature,
+                                        delegateExpiresAt: delegateBundle.delegateExpiresAt,
                                         isPaidMode: true
                                     }));
                                 }
@@ -2490,7 +3107,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 }
             } else {
                 isAuthenticated = true;
-                startInitialAbortTimer();
+                startOpeningCountdownDisplay();
             }
 
             updateLifecycleButtons();
@@ -2501,12 +3118,8 @@ function handleStandardP2PMessage(data, isRestored = false) {
         case 'GAME_STATE':
             if (Array.isArray(data.moves)) {
                 game.reset();
-                for (const m of data.moves) {
-                    game.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
-                }
-                if (!isAnalysisMode) {
-                    board.position(game.fen(), false);
-                }
+                for (const m of data.moves) game.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
+                if (!isAnalysisMode) board.position(game.fen(), false);
                 if (data.moves.length > 0) {
                     const lm = game.history({ verbose: true }).pop();
                     if (lm) highlightLastMove(lm.from, lm.to);
@@ -2515,6 +3128,9 @@ function handleStandardP2PMessage(data, isRestored = false) {
             if (data.timeControlName && timeControlLimits[data.timeControlName]) {
                 $('#time-control-select').val(data.timeControlName);
             }
+            if (typeof data.fundedFromVault === 'boolean') isVaultMatch = data.fundedFromVault;
+            if (data.cubeMultiplier) cubeMultiplier = Number(data.cubeMultiplier);
+            if (data.cubeOwner !== undefined) cubeOwner = data.cubeOwner;
             syncClocksFromServerPayload(data);
 
             if (isSpectator) {
@@ -2564,6 +3180,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 board.orientation(myAssignedColor === 'w' ? 'white' : 'black');
                 reapplyBoardHighlights();
             }
+            if (data.fundedFromVault) isVaultMatch = true;
             if (data.username && !isSpectator) myUsername = data.username;
             isAuthenticated = true;
             updateProfileRatingsDisplay();
@@ -2573,10 +3190,10 @@ function handleStandardP2PMessage(data, isRestored = false) {
             } else {
                 createdChallengeMatchId = null;
                 $('#challenge-link-display').addClass('hidden-element');
-                startInitialAbortTimer();
+                startOpeningCountdownDisplay();
                 updateTurnStatusDisplay();
             }
-            appendSystemMessage(`🛡️ Cryptographic session verified (${myAssignedColor === 'w' ? 'WHITE' : 'BLACK'}).`, false);
+            appendSystemMessage(`🛡️ Cryptographic session verified (${myAssignedColor === 'w' ? 'WHITE' : 'BLACK'}${isVaultMatch ? ' • VAULT' : ''}).`, false);
             break;
 
         case 'USER_INFO':
@@ -2597,8 +3214,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 const newRating = playerRatings[fmt] || 2000;
                 const diff = newRating - oldRating;
                 if (diff !== 0) {
-                    const sign = diff > 0 ? '+' : '';
-                    appendSystemMessage(`📈 Rating updated: ${newRating} (${sign}${diff})`, false);
+                    appendSystemMessage(`📈 Rating updated: ${newRating} (${diff > 0 ? '+' : ''}${diff})`, false);
                 }
                 updateProfileRatingsDisplay();
             }
@@ -2606,21 +3222,24 @@ function handleStandardP2PMessage(data, isRestored = false) {
 
         case 'RESIGN':
             if (!gameResultSettled && isMatchActive) {
-                appendSystemMessage("🏳️ Opponent resigned. You win!", false);
-                handleMatchCompletion('win', 'resignation');
+                if (isSpectator) {
+                    const res = data.winnerColor === 'w' ? 'white_win' : 'black_win';
+                    appendSystemMessage(`🏳️ ${data.winnerColor === 'w' ? 'Black' : 'White'} resigned.`, false);
+                    handleMatchCompletion(res, 'resignation');
+                } else {
+                    appendSystemMessage("🏳️ Opponent resigned. You win!", false);
+                    handleMatchCompletion('win', 'resignation');
+                }
             }
             break;
 
         case 'OPPONENT_JOINED':
         case 'OPPONENT_RECONNECTED':
-            if (opponentDisconnectTimer) {
-                clearInterval(opponentDisconnectTimer);
-                opponentDisconnectTimer = null;
-            }
+            if (opponentDisconnectTimer) { clearInterval(opponentDisconnectTimer); opponentDisconnectTimer = null; }
             createdChallengeMatchId = null;
             $('#challenge-link-display').addClass('hidden-element');
             appendSystemMessage("🟢 Opponent connected to arena.", false);
-            if (game.history().length < 2) startInitialAbortTimer();
+            if (game.history().length < 2) startOpeningCountdownDisplay();
             updateTurnStatusDisplay();
             break;
 
@@ -2631,18 +3250,10 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 appendSystemMessage(`⚠️ Opponent disconnected! ${waitSecs}s countdown started...`, true);
                 let secondsLeft = waitSecs;
                 opponentDisconnectTimer = setInterval(() => {
-                    if (gameResultSettled || !isMatchActive) {
-                        clearInterval(opponentDisconnectTimer);
-                        return;
-                    }
+                    if (gameResultSettled || !isMatchActive) { clearInterval(opponentDisconnectTimer); return; }
                     secondsLeft--;
                     $('#game-phase').text(`Opponent Disconnected (${secondsLeft}s)`);
-                    if (secondsLeft <= 0) {
-                        clearInterval(opponentDisconnectTimer);
-                        if (game.history().length < 2) {
-                            requestMatchAbort();
-                        }
-                    }
+                    if (secondsLeft <= 0) clearInterval(opponentDisconnectTimer);
                 }, 1000);
             }
             break;
@@ -2662,14 +3273,9 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 var captured = !!(targetPiece && targetPiece.color !== game.turn());
 
                 const oppMove = game.move({ from: data.from, to: data.to, promotion: data.promotion || 'q' });
-                if (!oppMove) {
-                    strengthenReconnection();
-                    break;
-                }
+                if (!oppMove) { strengthenReconnection(); break; }
 
-                // Immediately sync & repaint BOTH clocks from authoritative server snapshot
                 syncClocksFromServerPayload(data);
-
                 clearSquareSelection();
                 highlightLastMove(data.from, data.to);
                 board.position(game.fen());
@@ -2680,13 +3286,11 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 if (oppMove.flags && (oppMove.flags.includes('k') || oppMove.flags.includes('q'))) EventBus.emit('castle');
                 if (oppMove.promotion) EventBus.emit('promotion');
 
-                if (game.history().length < 2) startInitialAbortTimer();
-                else clearTimeout(openingMoveTimer);
+                if (game.history().length < 2) startOpeningCountdownDisplay();
+                else stopOpeningCountdownDisplay();
 
                 checkGameStatus();
-                if (!game.game_over() && !gameResultSettled) {
-                    executePremoves();
-                }
+                if (!game.game_over() && !gameResultSettled) executePremoves();
                 runChessClockEngine();
                 updateLifecycleButtons();
                 updateTurnStatusDisplay();
@@ -2702,7 +3306,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
             if (!gameResultSettled && isMatchActive) {
                 const reasonText = data.reason || 'completed';
                 if (!data.winnerColor) handleMatchCompletion('draw', reasonText);
-                else if (isSpectator) handleMatchCompletion('draw', reasonText);
+                else if (isSpectator) handleMatchCompletion(data.winnerColor === 'w' ? 'white_win' : 'black_win', reasonText);
                 else handleMatchCompletion(data.winnerColor === myAssignedColor ? 'win' : 'loss', reasonText);
             }
             break;
@@ -2727,18 +3331,34 @@ function handleStandardP2PMessage(data, isRestored = false) {
 // ============================================================================
 function canPremove() {
     return currentMode !== 'solo' && isMatchActive && !gameResultSettled && isAuthenticated &&
-        game.turn() !== myAssignedColor && !isSpectator && !isAnalysisMode;
+        game.turn() !== myAssignedColor && !isSpectator && !isAnalysisMode && !pendingCubeOffer;
+}
+
+function isCastlingPremovePair(fromSq, toSq) {
+    const pFrom = game.get(fromSq);
+    const pTo = game.get(toSq);
+    if (!pFrom || !pTo || pFrom.color !== myAssignedColor || pTo.color !== myAssignedColor) return false;
+    return pFrom.type === 'k' && pTo.type === 'r' && (
+        (myAssignedColor === 'w' && fromSq === 'e1' && (toSq === 'h1' || toSq === 'a1')) ||
+        (myAssignedColor === 'b' && fromSq === 'e8' && (toSq === 'h8' || toSq === 'a8'))
+    );
 }
 
 function executePremoves() {
-    if (pendingPremoves.length === 0 || game.game_over() || gameResultSettled) return;
+    if (pendingPremoves.length === 0 || game.game_over() || gameResultSettled || pendingCubeOffer) return;
     const pm = pendingPremoves.shift();
     renderPremoveHighlights();
 
-    const move = game.move({ from: pm.from, to: pm.to, promotion: pm.promotion || 'q' });
+    let targetSq = pm.to;
+    if (pm.from === 'e1' && pm.to === 'h1') targetSq = 'g1';
+    else if (pm.from === 'e1' && pm.to === 'a1') targetSq = 'c1';
+    else if (pm.from === 'e8' && pm.to === 'h8') targetSq = 'g8';
+    else if (pm.from === 'e8' && pm.to === 'a8') targetSq = 'c8';
+
+    const move = game.move({ from: pm.from, to: targetSq, promotion: pm.promotion || 'q' });
     if (move) {
         clearSquareSelection();
-        highlightLastMove(pm.from, pm.to);
+        highlightLastMove(move.from, move.to);
         board.position(game.fen(), false);
         updateCheckHighlight();
         updateCapturedPiecesAndMaterial();
@@ -2747,15 +3367,15 @@ function executePremoves() {
             p2pSocket.send(JSON.stringify({
                 type: 'CHESS_MOVE',
                 sessionId: mySessionId,
-                from: pm.from,
-                to: pm.to,
+                from: move.from,
+                to: move.to,
                 promotion: pm.promotion || 'q'
             }));
         }
         EventBus.emit('moveMade', { captured: !!move.captured, isPremove: true });
         if (move.flags && (move.flags.includes('k') || move.flags.includes('q'))) EventBus.emit('castle');
         if (move.promotion) EventBus.emit('promotion');
-        if (game.history().length >= 2) clearTimeout(openingMoveTimer);
+        if (game.history().length >= 2) stopOpeningCountdownDisplay();
         updateActiveClockGlow();
         updateLifecycleButtons();
         checkGameStatus();
@@ -2777,25 +3397,18 @@ function selectSquareAndHighlightTargets(square) {
     }
 
     $(`.square-${square}`).addClass('square-selected');
-
     const activeChess = isAnalysisMode ? analysisGame : game;
     const legalMoves = activeChess.moves({ square: square, verbose: true });
     legalMoves.forEach(m => {
-        if (m.captured || (m.flags && m.flags.includes('e'))) {
-            $(`.square-${m.to}`).addClass('square-legal-capture');
-        } else {
-            $(`.square-${m.to}`).addClass('square-legal-move');
-        }
+        if (m.captured || (m.flags && m.flags.includes('e'))) $(`.square-${m.to}`).addClass('square-legal-capture');
+        else $(`.square-${m.to}`).addClass('square-legal-move');
     });
 }
 
 function initChessboard() {
     function executeAnalysisVariationMove(source, target, promotion) {
         const move = analysisGame.move({ from: source, to: target, promotion: promotion });
-        if (!move) {
-            board.position(analysisGame.fen(), false);
-            return false;
-        }
+        if (!move) { board.position(analysisGame.fen(), false); return false; }
         clearSquareSelection();
         highlightLastMove(source, target);
         board.position(analysisGame.fen());
@@ -2812,10 +3425,7 @@ function initChessboard() {
     function executeMove(source, target, promotion) {
         var activeTurnBeforeMove = game.turn();
         var move = game.move({ from: source, to: target, promotion: promotion });
-        if (move === null) {
-            board.position(game.fen(), false);
-            return false;
-        }
+        if (move === null) { board.position(game.fen(), false); return false; }
 
         clearSquareSelection();
         highlightLastMove(source, target);
@@ -2860,8 +3470,8 @@ function initChessboard() {
                     promotion: promotion
                 }));
             }
-            if (game.history().length < 2) startInitialAbortTimer();
-            else clearTimeout(openingMoveTimer);
+            if (game.history().length < 2) startOpeningCountdownDisplay();
+            else stopOpeningCountdownDisplay();
 
             runChessClockEngine();
             updateLifecycleButtons();
@@ -2872,7 +3482,6 @@ function initChessboard() {
         return true;
     }
 
-    // Pure Click/Tap-and-Drop Configuration (Dragging completely disabled)
     board = ChessBoard('myBoard', {
         draggable: false,
         position: 'start',
@@ -2880,18 +3489,13 @@ function initChessboard() {
         pieceTheme: getPieceThemeUrl
     });
 
-    // Unified Click & Mobile Tap Handler (Select Piece -> Show Valid Targets -> Tap Target to Drop)
     $('#myBoard').off('click', '.square-55d63').on('click', '.square-55d63', function () {
         if (pendingPromotion) return;
         const clickedSq = $(this).attr('data-square');
         if (!clickedSq) return;
 
-        // 1. Post-game interactive variation analysis mode
         if (isAnalysisMode && gameResultSettled) {
-            if (analysisGame.game_over()) {
-                clearSquareSelection();
-                return;
-            }
+            if (analysisGame.game_over()) { clearSquareSelection(); return; }
             if (selectedSquare && selectedSquare !== clickedSq) {
                 const legalMoves = analysisGame.moves({ square: selectedSquare, verbose: true });
                 if (legalMoves.some(m => m.to === clickedSq)) {
@@ -2920,9 +3524,12 @@ function initChessboard() {
             return;
         }
 
-        // 2. Guard checks for live play
         if (!isMatchActive || gameResultSettled || isSpectator || game.game_over()) {
             clearSquareSelection();
+            return;
+        }
+        if (pendingCubeOffer) {
+            showToast("Accept or Drop the Doubling Cube proposal first.", "warn");
             return;
         }
         if (isPaidMode && !isAuthenticated) {
@@ -2932,8 +3539,13 @@ function initChessboard() {
         }
         if (currentMode === 'solo' && isBotThinking) return;
 
-        // 3. Tap/Click-to-Premove when it is opponent's turn
         if (canPremove()) {
+            const clickedPiece = game.get(clickedSq);
+            if (selectedSquare && selectedSquare === clickedSq) { clearSquareSelection(); return; }
+            if (selectedSquare && clickedPiece && clickedPiece.color === myAssignedColor && !isCastlingPremovePair(selectedSquare, clickedSq)) {
+                selectSquareAndHighlightTargets(clickedSq);
+                return;
+            }
             if (selectedSquare && selectedSquare !== clickedSq) {
                 const fromSq = selectedSquare;
                 const movingPiece = game.get(fromSq);
@@ -2953,21 +3565,12 @@ function initChessboard() {
                 renderPremoveHighlights();
                 return;
             }
-            const sqPiece = game.get(clickedSq);
-            if (sqPiece && sqPiece.color === myAssignedColor) {
-                if (selectedSquare === clickedSq) clearSquareSelection();
-                else selectSquareAndHighlightTargets(clickedSq);
-            } else {
-                clearSquareSelection();
-            }
+            if (clickedPiece && clickedPiece.color === myAssignedColor) selectSquareAndHighlightTargets(clickedSq);
+            else clearSquareSelection();
             return;
         }
 
-        // 4. Standard Click/Tap-and-Drop on player's turn
-        if (game.turn() !== myAssignedColor) {
-            clearSquareSelection();
-            return;
-        }
+        if (game.turn() !== myAssignedColor) { clearSquareSelection(); return; }
 
         if (selectedSquare && selectedSquare !== clickedSq) {
             const legalMoves = game.moves({ square: selectedSquare, verbose: true });
@@ -3010,25 +3613,20 @@ function initChessboard() {
 }
 
 // ============================================================================
-// 16. PERSISTENT LOBBY TELEMETRY & SOCIAL PRESENCE SOCKET + BRIDGE
+// 16. PERSISTENT LOBBY TELEMETRY & SOCIAL BRIDGE
 // ============================================================================
 function connectLobbyTelemetrySocket() {
     if (lobbySocket && lobbySocket.readyState === WebSocket.OPEN) {
         lobbySocket.send(JSON.stringify({ type: 'GET_LOBBY_TELEMETRY' }));
         return;
     }
-    if (lobbySocket && lobbySocket.readyState === WebSocket.CONNECTING) {
-        return;
-    }
+    if (lobbySocket && lobbySocket.readyState === WebSocket.CONNECTING) return;
 
     try {
         lobbySocket = new WebSocket(WS_URL);
 
         lobbySocket.onopen = function () {
-            if (lobbyReconnectTimer) {
-                clearTimeout(lobbyReconnectTimer);
-                lobbyReconnectTimer = null;
-            }
+            if (lobbyReconnectTimer) { clearTimeout(lobbyReconnectTimer); lobbyReconnectTimer = null; }
             if (window.LitSocial && typeof window.LitSocial.onSocketOpen === 'function') {
                 window.LitSocial.onSocketOpen(lobbySocket);
             }
@@ -3038,11 +3636,9 @@ function connectLobbyTelemetrySocket() {
         lobbySocket.onmessage = function (ev) {
             try {
                 const data = JSON.parse(ev.data);
-
                 if (window.LitSocial && typeof window.LitSocial.handleMessage === 'function') {
                     if (window.LitSocial.handleMessage(data)) return;
                 }
-
                 if (data.type === 'LOBBY_TELEMETRY') {
                     if (data.totalGames) $('#total-games').text(Number(data.totalGames).toLocaleString());
                     if (data.activeGames !== undefined) $('#active-games').text(data.activeGames);
@@ -3052,7 +3648,8 @@ function connectLobbyTelemetrySocket() {
                     if (Array.isArray(data.liveMatches) && data.liveMatches.length > 0) {
                         $('#live-matches-ticker').removeClass('hidden-element');
                         data.liveMatches.forEach(m => {
-                            const pill = $(`<div class="ticker-match-pill">⚔️ <strong>${sanitizeHTML(m.white)}</strong> vs <strong>${sanitizeHTML(m.black)}</strong> (${m.timeControl})</div>`);
+                            const cubeTag = m.cubeMultiplier > 1 ? ` 🎲${m.cubeMultiplier}x` : '';
+                            const pill = $(`<div class="ticker-match-pill">⚔️ <strong>${sanitizeHTML(m.white)}</strong> vs <strong>${sanitizeHTML(m.black)}</strong> (${sanitizeHTML(m.timeControl)}${cubeTag})</div>`);
                             pill.click(() => spectateMatchById(m.matchId));
                             listEl.append(pill);
                         });
@@ -3073,8 +3670,8 @@ function connectLobbyTelemetrySocket() {
         };
     } catch (_) {}
 }
+window.connectLobbyTelemetrySocket = connectLobbyTelemetrySocket;
 
-// Bridge API consumed by public/social.js
 window.LitChessBridge = {
     getContext() {
         return {
@@ -3089,22 +3686,14 @@ window.LitChessBridge = {
             isMatchActive
         };
     },
-
-    async claimEscrowBalance() {
-        await claimFailedPayoutOnChain();
-    },
-
-    async refreshClaimableBalance(silent = true) {
-        await checkClaimablePayoutBalance(silent);
-    },
-
+    async claimEscrowBalance() { await claimFailedPayoutOnChain(); },
+    async refreshClaimableBalance(silent = true) { await checkClaimablePayoutBalance(silent); },
     launchDirectMatch(data) {
         if (!data || !data.matchId) return;
         if (isMatchActive && !gameResultSettled && !isSpectator) {
             showToast("Finish your current match before starting a new duel.", "warn");
             return;
         }
-
         resetMatchEnvironment();
         currentMode = '2p';
         isPaidMode = !!data.isPaid;
@@ -3114,12 +3703,8 @@ window.LitChessBridge = {
         $('#paid-label-text').toggleClass('active-text', isPaidMode);
         $('#free-label-text').toggleClass('active-text', !isPaidMode);
 
-        if (data.timeControl && timeControlLimits[data.timeControl]) {
-            $('#time-control-select').val(data.timeControl);
-        }
-        if (data.isPaid && data.stake) {
-            $('#stake-amount-input').val(data.stake);
-        }
+        if (data.timeControl && timeControlLimits[data.timeControl]) $('#time-control-select').val(data.timeControl);
+        if (data.isPaid && data.stake) $('#stake-amount-input').val(data.stake);
 
         setupUIPerMode();
         resetClocksToSelectedFormat();
@@ -3148,17 +3733,12 @@ window.LitChessBridge = {
         saveGameState();
         showToast(`⚔️ Direct duel launched vs ${opponentUsername} (${myAssignedColor === 'w' ? 'WHITE' : 'BLACK'})!`, "success");
     },
-
     loadReplayForAnalysis(gameRecord) {
-        if (!gameRecord || !gameRecord.pgn) {
-            showToast("No PGN moves stored for this match.", "warn");
-            return;
-        }
+        if (!gameRecord || !gameRecord.pgn) { showToast("No PGN moves stored for this match.", "warn"); return; }
         if (isMatchActive && !gameResultSettled && !isSpectator) {
             showToast("Finish your live match before opening a replay.", "warn");
             return;
         }
-
         resetMatchEnvironment();
         $('#home-view-container').addClass('hidden-element');
         $('#arena-app-wrapper').removeClass('hidden-element');
@@ -3191,7 +3771,6 @@ window.LitChessBridge = {
         updateFloatingControls();
         showToast(`Loaded replay: ${replayWhiteName} vs ${replayBlackName}. Use ← / → or play variations!`, "info", 4000);
     },
-
     openClubTournament(tourneyId) {
         if (isMatchActive && !gameResultSettled && !isSpectator) {
             showToast("Finish your live match before entering a club tournament.", "warn");
@@ -3240,13 +3819,8 @@ function getTimeControlValueForName(tcName) {
 }
 window.getTimeControlValueForName = getTimeControlValueForName;
 
-function getTimeControlValue() {
-    return getTimeControlValueForName($('#time-control-select').val());
-}
-
-function getSidePreferenceValue() {
-    return parseInt($('input[name="sidePref"]:checked').val() || 2, 10);
-}
+function getTimeControlValue() { return getTimeControlValueForName($('#time-control-select').val()); }
+function getSidePreferenceValue() { return parseInt($('input[name="sidePref"]:checked').val() || 2, 10); }
 
 function updateQuickAddOpponentButton() {
     const canQuickAdd = !isSpectator &&
@@ -3284,6 +3858,7 @@ function updateProfileRatingsDisplay() {
     $('#opponent-rating').text(currentMode !== 'solo' ? `(${opponentRatings[activeFormat] || 2000})` : '');
     updateQuickAddOpponentButton();
 }
+window.updateProfileRatingsDisplay = updateProfileRatingsDisplay;
 
 function resetClocksToSelectedFormat() {
     var format = $('#time-control-select').val();
@@ -3304,30 +3879,42 @@ function updateTurnStatusDisplay() {
     $('#game-phase').text(`Status: ${who}`);
 }
 
+function stopOpeningCountdownDisplay() {
+    if (openingCountdownInterval) { clearInterval(openingCountdownInterval); openingCountdownInterval = null; }
+}
+
+function startOpeningCountdownDisplay() {
+    stopOpeningCountdownDisplay();
+    if (currentMode === 'solo' || isSpectator) return;
+    if (isPaidMode && !isAuthenticated) return;
+    if (game.history().length >= 2) return;
+
+    let remaining = 42;
+    const renderPhase = () => {
+        if (gameResultSettled || !isMatchActive || game.history().length >= 2) {
+            stopOpeningCountdownDisplay();
+            return;
+        }
+        const waitingOn = game.history().length === 0 ? "White's opening move" : "Black's opening reply";
+        $('#game-phase').text(`Status: Awaiting ${waitingOn} (${remaining}s)`);
+    };
+    renderPhase();
+    openingCountdownInterval = setInterval(() => {
+        remaining = Math.max(0, remaining - 1);
+        renderPhase();
+        if (remaining <= 0) stopOpeningCountdownDisplay();
+    }, 1000);
+}
+
 function clearAllTimers() {
     if (queuePollingInterval) clearInterval(queuePollingInterval);
     clearInterval(chessClockTicker);
-    clearTimeout(openingMoveTimer);
+    stopOpeningCountdownDisplay();
     if (p2pReconnectTimer) { clearTimeout(p2pReconnectTimer); p2pReconnectTimer = null; }
     if (abortFallbackTimer) { clearTimeout(abortFallbackTimer); abortFallbackTimer = null; }
     if (queueTimeout) { clearTimeout(queueTimeout); queueTimeout = null; }
     if (opponentDisconnectTimer) { clearInterval(opponentDisconnectTimer); opponentDisconnectTimer = null; }
     if (pairingTimeoutId) clearTimeout(pairingTimeoutId);
-}
-
-function startInitialAbortTimer() {
-    if (currentMode === 'solo' || isSpectator) return;
-    if (isPaidMode && !isAuthenticated) return;
-    clearTimeout(openingMoveTimer);
-    if (game.history().length < 2) {
-        const waitingOn = game.history().length === 0 ? "White's opening move" : "Black's opening reply";
-        $('#game-phase').text(`Status: Awaiting ${waitingOn} (38s)`);
-        openingMoveTimer = setTimeout(() => {
-            if (!gameResultSettled && game.history().length < 2 && isMatchActive) {
-                requestMatchAbort();
-            }
-        }, 38000);
-    }
 }
 
 function checkGameStatus() {
@@ -3336,10 +3923,14 @@ function checkGameStatus() {
 
     if (game.in_checkmate()) {
         var winnerIsWhite = (game.turn() === 'b');
-        var iAmWinner = (winnerIsWhite && myAssignedColor === 'w') || (!winnerIsWhite && myAssignedColor === 'b');
         appendSystemMessage(`👑 Checkmate! ${winnerIsWhite ? "White" : "Black"} victorious!`, false);
         flashCheckmatedKing();
-        handleMatchCompletion(iAmWinner ? 'win' : 'loss', 'checkmate');
+        if (isSpectator) {
+            handleMatchCompletion(winnerIsWhite ? 'white_win' : 'black_win', 'checkmate');
+        } else {
+            var iAmWinner = (winnerIsWhite && myAssignedColor === 'w') || (!winnerIsWhite && myAssignedColor === 'b');
+            handleMatchCompletion(iAmWinner ? 'win' : 'loss', 'checkmate');
+        }
         return;
     }
     if (game.in_check()) EventBus.emit('check');
@@ -3368,7 +3959,9 @@ function handleMatchCompletion(result, reason = '') {
     clearSquareSelection();
     pendingTakebackOfferFromOpponent = false;
     pendingTakebackSent = false;
-    $('#takeback-offer-prompt, #draw-offer-prompt').addClass('hidden-element');
+    pendingCubeOffer = false;
+    pendingCubeSent = false;
+    $('#takeback-offer-prompt, #draw-offer-prompt, #cube-offer-prompt').addClass('hidden-element');
     if (!isSpectator) setChatEnabled(false);
     isMatchActive = false;
     $('.chess-clock').removeClass('clock-running');
@@ -3377,10 +3970,15 @@ function handleMatchCompletion(result, reason = '') {
     $('#analysis-moves-panel, #analysis-controls').removeClass('hidden-element');
     renderLiveMoveNotation();
 
-    const reasonSuffix = reason ? ` (${reason.replace(/_/g, ' ')})` : '';
-    const label = result === 'win' ? '🏆 Victory' : (result === 'loss' ? '💀 Defeat' : '🤝 Draw');
+    const reasonSuffix = reason ? ` (${String(reason).replace(/_/g, ' ')})` : '';
+    let label = '🤝 Draw';
+    if (result === 'win') label = '🏆 Victory';
+    else if (result === 'loss') label = '💀 Defeat';
+    else if (result === 'white_win') label = '🏆 White Wins';
+    else if (result === 'black_win') label = '🏆 Black Wins';
+
     $('#game-phase').text(`Status: ${label}${reasonSuffix}`);
-    showToast(`Match Completed: ${label}${reasonSuffix}`, result === 'win' ? 'success' : 'info');
+    showToast(`Match Completed: ${label}${reasonSuffix}`, (result === 'win' || result === 'white_win' || result === 'black_win') ? 'success' : 'info');
 
     EventBus.emit('gameEnd', { result, reason });
     localStorage.removeItem(STORAGE_KEY);
@@ -3403,12 +4001,18 @@ function resetMatchEnvironment() {
     gameResultSettled = false;
     isAnalysisMode = false;
     isReplayMode = false;
+    isVaultMatch = false;
+    cubeMultiplier = 1;
+    cubeOwner = null;
+    pendingCubeOffer = false;
+    pendingCubeSent = false;
     pendingDrawOffer = false;
     pendingDrawOfferFromOpponent = false;
     pendingTakebackOfferFromOpponent = false;
     pendingTakebackSent = false;
     pendingRematchOffer = false;
     isInQueue = false;
+    isQueuedInVault = false;
     activeMatchId = null;
     isMatchActive = false;
     isSpectator = false;
@@ -3419,12 +4023,13 @@ function resetMatchEnvironment() {
 
     $('#combat-chat-heading').text('💬 Combat Comms');
     $('#chat-text-input').attr('placeholder', 'Transmit message...');
-    $('#challenge-link-display, #spectator-banner, #tx-status-badge, #engine-best-move-badge').addClass('hidden-element');
+    $('#challenge-link-display, #spectator-banner, #tx-status-badge, #engine-best-move-badge, #cube-multiplier-badge').addClass('hidden-element');
     $('#analysis-eval-gauge').addClass('hidden-eval');
     $('#analysis-controls, #analysis-moves-panel, #post-game-controls').addClass('hidden-element');
     $('#match-settings-box, #live-action-controls').removeClass('hidden-element');
-    $('#takeback-offer-prompt, #draw-offer-prompt').addClass('hidden-element');
+    $('#takeback-offer-prompt, #draw-offer-prompt, #cube-offer-prompt').addClass('hidden-element');
     $('#btn-abort').prop('disabled', true).text("Abort Match");
+    $('#btn-double-cube').addClass('hidden-element').prop('disabled', true).text("🎲 Double (2x)");
     $('#btn-takeback').prop('disabled', true).text("↩️ Takeback");
     $('#btn-resign, #btn-draw').prop('disabled', true);
     $('#game-phase').text("Status: Idle");
@@ -3462,7 +4067,12 @@ function handleFindMatchButtonClick() {
                 showToast('Enter a valid wager (max ' + MAX_STAKE_ZKLTC + ' zkLTC).', "error");
                 return;
             }
-            initiateChainMatchmaking(stake, getTimeControlValue(), getSidePreferenceValue());
+            const useVault = contractSupportsV2Vault && $('#toggle-vault-mode').is(':checked');
+            if (useVault) {
+                initiateVaultMatchmaking(stake, $('#time-control-select').val() || 'blitz', getSidePreferenceValue());
+            } else {
+                initiateChainMatchmaking(stake, getTimeControlValue(), getSidePreferenceValue());
+            }
         } else {
             initiateFreeMatchmaking();
         }
@@ -3473,13 +4083,17 @@ function handleFindMatchButtonClick() {
 
 function forceResetQueueUI() {
     isInQueue = false;
+    isQueuedInVault = false;
     if (queuePollingInterval) clearInterval(queuePollingInterval);
     if (queueTimeout) clearTimeout(queueTimeout);
+    const useVault = contractSupportsV2Vault && $('#toggle-vault-mode').is(':checked');
     const defaultLabel = currentMode === 'solo'
         ? "START ENGINE MATCH"
         : (currentMode === 'tourney'
             ? (isPaidMode ? "JOIN TOURNAMENT" : "JOIN FREE TOURNAMENT")
-            : (isPaidMode ? "JOIN MATCHMAKING QUEUE" : "FIND FREE MATCH"));
+            : (isPaidMode
+                ? (useVault ? "⚡ INSTANT VAULT MATCH" : "JOIN MATCHMAKING QUEUE")
+                : "FIND FREE MATCH"));
 
     $('#btn-find-match')
         .removeClass('hidden-element')
@@ -3492,6 +4106,14 @@ function forceResetQueueUI() {
 }
 
 async function cancelQueue() {
+    if (isQueuedInVault) {
+        if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
+            p2pSocket.send(JSON.stringify({ type: 'CANCEL_VAULT_QUEUE' }));
+        }
+        forceResetQueueUI();
+        showToast("Left Instant Session Vault queue.", "info");
+        return;
+    }
     if (!isPaidMode) {
         if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
             p2pSocket.send(JSON.stringify({ type: 'CANCEL_FREE_QUEUE' }));
@@ -3500,13 +4122,10 @@ async function cancelQueue() {
         showToast("Left matchmaking queue.", "info");
         return;
     }
-    if (!userWalletAddress || !signer) {
-        forceResetQueueUI();
-        return;
-    }
+    if (!userWalletAddress || !signer) { forceResetQueueUI(); return; }
     const stake = queuedStake || parseFloat($('#stake-amount-input').val()) || 0.01;
     const tcValue = (queuedTc !== undefined && queuedTc !== null) ? queuedTc : getTimeControlValue();
-    const escrow = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
+    const escrow = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
     try {
         const tx = await escrow.cancelQueue(ethers.utils.parseEther(stake.toString()), tcValue);
         showToast("Cancelling queue & refunding stake...", "info");
@@ -3628,7 +4247,7 @@ function showRematchButtons() {
             p2pSocket.send(JSON.stringify({ type: 'REMATCH_RESPONSE', accepted: true, sessionId: mySessionId }));
         }
         btnContainer.remove();
-        startNewRematch();
+        setTimeout(() => startNewRematch(), 160);
     });
     declineBtn.click(() => {
         if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
@@ -3642,13 +4261,21 @@ function showRematchButtons() {
 }
 
 function startNewRematch() {
+    const wasVault = isVaultMatch;
     const nextSidePref = (myAssignedColor === 'w') ? 1 : 0;
     $('#side-pref-container input[value="' + nextSidePref + '"]').prop('checked', true);
 
     resetMatchEnvironment();
     var stake = $('#stake-amount-input').val() || 0.01;
-    if (isPaidMode) initiateChainMatchmaking(stake, getTimeControlValue(), nextSidePref);
-    else initiateFreeMatchmaking(nextSidePref);
+    if (isPaidMode) {
+        if (wasVault && contractSupportsV2Vault) {
+            initiateVaultMatchmaking(stake, $('#time-control-select').val() || 'blitz', nextSidePref);
+        } else {
+            initiateChainMatchmaking(stake, getTimeControlValue(), nextSidePref);
+        }
+    } else {
+        initiateFreeMatchmaking(nextSidePref);
+    }
 }
 
 function startSoloMatch() {
@@ -3681,9 +4308,7 @@ function startSoloMatch() {
     runChessClockEngine();
     updateTurnStatusDisplay();
 
-    if (myAssignedColor === 'b') {
-        setTimeout(executeBotTurn, 400);
-    }
+    if (myAssignedColor === 'b') setTimeout(executeBotTurn, 400);
 }
 
 function setupUIPerMode() {
@@ -3708,6 +4333,7 @@ function setupUIPerMode() {
         isPaidMode = $('#toggle-paid-mode').is(':checked');
         $('#staking-ui-container').toggleClass('disabled-ui', !isPaidMode);
     }
+    updateVaultAvailabilityUI();
     forceResetQueueUI();
     updateProfileRatingsDisplay();
     updateFloatingControls();
@@ -3754,22 +4380,50 @@ $(document).ready(function () {
     $('#promo-btn-r').click(() => { if (pendingPromotion) pendingPromotion.callback('r'); });
     $('#promo-btn-b').click(() => { if (pendingPromotion) pendingPromotion.callback('b'); });
     $('#promo-btn-n').click(() => { if (pendingPromotion) pendingPromotion.callback('n'); });
-    $('#promo-cancel-btn').click(() => {
-        hidePromotionSelector();
-        clearSquareSelection();
-    });
-    $('#promotion-selector').click(function (e) {
-        if (e.target === this) {
-            hidePromotionSelector();
-            clearSquareSelection();
+    $('#promo-cancel-btn').click(() => { hidePromotionSelector(); clearSquareSelection(); });
+    $('#promotion-selector').click(function (e) { if (e.target === this) { hidePromotionSelector(); clearSquareSelection(); } });
+
+    // Session Vault modal bindings
+    $('#btn-open-vault-home, #btn-open-vault-arena').click(openVaultModal);
+    $('#btn-close-vault-modal').click(() => $('#vault-modal').addClass('hidden-element'));
+    $('#vault-modal').click(function (e) { if (e.target === this) $(this).addClass('hidden-element'); });
+    $('#btn-vault-deposit').click(handleVaultDeposit);
+    $('#btn-vault-withdraw').click(handleVaultWithdraw);
+    $('#btn-vault-authorize-session').click(handleAuthorizeVaultSession);
+    $('#btn-vault-revoke-session').click(handleRevokeVaultSession);
+    $('#toggle-vault-mode').change(() => forceResetQueueUI());
+
+    // Doubling Cube action bindings
+    $('#btn-double-cube').click(() => {
+        if (!isMatchActive || !isVaultMatch || gameResultSettled || pendingCubeSent || pendingCubeOffer) return;
+        if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
+            p2pSocket.send(JSON.stringify({ type: 'CUBE_OFFER', sessionId: mySessionId }));
         }
+    });
+    $('#btn-accept-cube').click(() => {
+        if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
+            p2pSocket.send(JSON.stringify({ type: 'CUBE_RESPONSE', accepted: true, sessionId: mySessionId }));
+        }
+        $('#cube-offer-prompt').addClass('hidden-element');
+    });
+    $('#btn-drop-cube').click(() => {
+        if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
+            p2pSocket.send(JSON.stringify({ type: 'CUBE_RESPONSE', accepted: false, sessionId: mySessionId }));
+        }
+        $('#cube-offer-prompt').addClass('hidden-element');
+        pendingCubeOffer = false;
     });
 
     loadSettings();
     setupUsernameModalHandlers();
     connectLobbyTelemetrySocket();
     setInterval(connectLobbyTelemetrySocket, 12000);
-    setInterval(() => { if (userWalletAddress) checkClaimablePayoutBalance(true); }, 45000);
+    setInterval(() => {
+        if (userWalletAddress) {
+            checkClaimablePayoutBalance(true);
+            if (contractSupportsV2Vault) refreshVaultStatus();
+        }
+    }, 45000);
 
     ['move', 'capture', 'check', 'castle', 'promotion', 'notification', 'gameStart', 'gameEnd'].forEach(s => {
         soundManager.loadSound(s, `sounds/${s}.mp3`);
@@ -3784,18 +4438,10 @@ $(document).ready(function () {
     $(window).on('resize orientationchange', () => {
         if (!board) return;
         clearTimeout(boardResizeTimer);
-        boardResizeTimer = setTimeout(() => {
-            board.resize();
-            reapplyBoardHighlights();
-        }, 120);
+        boardResizeTimer = setTimeout(() => { board.resize(); reapplyBoardHighlights(); }, 120);
     });
 
-    $('#btn-flip-board').click(() => {
-        if (board) {
-            board.flip();
-            reapplyBoardHighlights();
-        }
-    });
+    $('#btn-flip-board').click(() => { if (board) { board.flip(); reapplyBoardHighlights(); } });
     $('#btn-copy-pgn').click(() => {
         navigator.clipboard.writeText(game.pgn() || "No moves played yet.");
         showToast("PGN copied to clipboard!", "success");
@@ -3822,10 +4468,7 @@ $(document).ready(function () {
         $('#home-view-container').addClass('hidden-element');
         $('#arena-app-wrapper').removeClass('hidden-element');
         if (board === null) initChessboard();
-        else {
-            board.resize();
-            reapplyBoardHighlights();
-        }
+        else { board.resize(); reapplyBoardHighlights(); }
         updateFloatingControls();
     });
 
@@ -3834,6 +4477,7 @@ $(document).ready(function () {
         $('#staking-ui-container').toggleClass('disabled-ui', !isPaidMode);
         $('#paid-label-text').toggleClass('active-text', isPaidMode);
         $('#free-label-text').toggleClass('active-text', !isPaidMode);
+        updateVaultAvailabilityUI();
         forceResetQueueUI();
     });
 
@@ -3859,33 +4503,20 @@ $(document).ready(function () {
         $('#btn-send-chat').click();
     });
 
-    $('#btn-abort').click(() => {
-        requestMatchAbort();
-    });
+    $('#btn-abort').click(() => requestMatchAbort());
 
     $('#btn-takeback').click(() => {
         if (gameResultSettled || !isMatchActive || isSpectator) return;
-
-        // Solo mode: immediate standard 2-ply (or 1-ply) undo against engine
         if (currentMode === 'solo') {
             if (isBotThinking) return;
             const plies = (game.turn() === myAssignedColor) ? 2 : 1;
-            if (game.history().length < plies) {
-                showToast("No move to take back.", "warn");
-                return;
-            }
-            for (let i = 0; i < plies; i++) {
-                game.undo();
-            }
+            if (game.history().length < plies) { showToast("No move to take back.", "warn"); return; }
+            for (let i = 0; i < plies; i++) game.undo();
             clearSquareSelection();
             board.position(game.fen(), false);
             const hist = game.history({ verbose: true });
-            if (hist.length > 0) {
-                const lm = hist[hist.length - 1];
-                highlightLastMove(lm.from, lm.to);
-            } else {
-                clearMoveHighlights();
-            }
+            if (hist.length > 0) highlightLastMove(hist[hist.length - 1].from, hist[hist.length - 1].to);
+            else clearMoveHighlights();
             updateCheckHighlight();
             updateCapturedPiecesAndMaterial();
             renderLiveMoveNotation();
@@ -3896,15 +4527,10 @@ $(document).ready(function () {
             showToast("Move taken back.", "info", 2000);
             return;
         }
-
-        // PvP mode: send takeback request to opponent
         if (pendingTakebackSent || pendingTakebackOfferFromOpponent) return;
         if (isPaidMode && !isAuthenticated) return;
         const minPlies = (game.turn() === myAssignedColor) ? 2 : 1;
-        if (game.history().length < minPlies) {
-            showToast("No move available to take back yet.", "warn");
-            return;
-        }
+        if (game.history().length < minPlies) { showToast("No move available to take back yet.", "warn"); return; }
         if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
             pendingTakebackSent = true;
             updateLifecycleButtons();
@@ -3929,6 +4555,7 @@ $(document).ready(function () {
         pendingTakebackOfferFromOpponent = false;
         updateLifecycleButtons();
     });
+
     $('#btn-resign').click(() => {
         if (!gameResultSettled && game.history().length >= 2 && isMatchActive) {
             appendSystemMessage(`🏳️ ${myUsername} resigned.`, true);
@@ -4009,8 +4636,11 @@ $(document).ready(function () {
 
     $('#btn-find-match').off('click').on('click', handleFindMatchButtonClick);
 
-    autoReconnectWallet().finally(() => {
-        checkForChallengeLink();
-        restoreGameState();
+    // Sync public contract config first, then reconnect wallet & check invite/restore state
+    syncServerPublicConfig().finally(() => {
+        autoReconnectWallet().finally(() => {
+            const openedChallengeLink = checkForChallengeLink();
+            if (!openedChallengeLink) restoreGameState();
+        });
     });
 });

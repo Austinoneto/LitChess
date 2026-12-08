@@ -1,7 +1,14 @@
 /**
  * ============================================================================
  * LITCHESS SOCIAL, PRESENCE, DMs, CLUBS & DIRECT CHALLENGE CLIENT ENGINE
- * File: public/social.js (Loaded immediately after public/app.js)
+ * File: public/social.js — HARDENED V2 BUILD (Loaded immediately after public/app.js)
+ * Upgrades:
+ *  - ZERO private key transmission in direct challenges: signs invite locally for
+ *    targetWallet and transmits ONLY challengeSignature (never ephemeralPrivateKey)
+ *  - Expiring 24h delegated session key support (passes delegateExpiresAt in AUTH_SOCIAL)
+ *  - Independent countdown timers for incoming vs outgoing challenge banners
+ *  - Incremental DM inbox & badge updates on DM_RECEIVED (eliminates full-sync storms)
+ *  - Null-safe match reason rendering in Player Profile Dossier
  * ============================================================================
  */
 
@@ -35,7 +42,8 @@
         dcTarget: null,
         activeIncomingChallenge: null,
         activeOutgoingChallenge: null,
-        challengeCountdownTimer: null,
+        incomingCountdownTimer: null,
+        outgoingCountdownTimer: null,
         presenceIdleTimer: null,
         isAway: false,
         searchTimers: { home: null, arena: null }
@@ -82,7 +90,6 @@
                     ...(prev || {}),
                     ...c,
                     matchId: k,
-                    // Never downgrade an already-claimable item back to waiting_invite unless server confirms live invite
                     status: c.status || (prev && prev.status) || 'claimable'
                 });
             }
@@ -106,7 +113,6 @@
             });
         }
         for (const c of (state.pendingClaims || [])) {
-            // Show claimable items (and any waiting_invite older than 2.5 min whose timer expired offline)
             const expiredOffline = c.status === 'waiting_invite' && c.createdAt && (Date.now() - c.createdAt > 130000);
             if (c.status === 'claimable' || expiredOffline) {
                 items.push({ ...c, status: 'claimable' });
@@ -169,7 +175,6 @@
         const wallet = (ctx.wallet || state.authedWallet || '').toLowerCase();
         if (!wallet || !ctx.contract) return;
 
-        // Re-sync local claims into state even before/without WS
         mergeClaims(wallet, state.pendingClaims);
         const list = [...state.pendingClaims];
         let changed = false;
@@ -193,7 +198,6 @@
                         item.amount = exactEth;
                         changed = true;
                     }
-                    // If this is NOT currently an active live outgoing banner, mark it claimable immediately!
                     const isLiveOutgoing = state.activeOutgoingChallenge &&
                         String(state.activeOutgoingChallenge.matchId || '').toLowerCase() === item.matchId;
                     if (!isLiveOutgoing && item.status !== 'claimable') {
@@ -212,7 +216,7 @@
     }
 
     // =========================================================================
-    // 1. HELPERS (Copy-paste-safe HTML escaping & Time Control formatting)
+    // 1. HELPERS
     // =========================================================================
     function esc(str) {
         return String(str == null ? '' : str)
@@ -304,7 +308,7 @@
     }
 
     // =========================================================================
-    // 2. ZERO-POPUP SOCIAL AUTHENTICATION (RACE-FREE ON F5 REFRESH) & PRESENCE
+    // 2. ZERO-POPUP EXPIRING SOCIAL AUTHENTICATION & PRESENCE
     // =========================================================================
     function scheduleAuthRetry(delayMs = 700) {
         if (state.authRetryTimer) clearTimeout(state.authRetryTimer);
@@ -331,7 +335,6 @@
 
         if (state.authedWallet === wallet) return;
 
-        // If socket is open but we missed SOCIAL_HELLO (or nonce was spent), wait briefly then reconnect
         if (!state.nonce) {
             scheduleAuthRetry(600);
             return;
@@ -362,7 +365,8 @@
                     wallet,
                     signature,
                     delegateAddress: delegateBundle.delegateAddress,
-                    delegateSignature: delegateBundle.delegateSignature
+                    delegateSignature: delegateBundle.delegateSignature,
+                    delegateExpiresAt: delegateBundle.delegateExpiresAt
                 }));
             } else if (ctx.signer) {
                 const signature = await ctx.signer.signMessage(expectedMsg);
@@ -686,19 +690,69 @@
         });
     }
 
+    function applyIncrementalDmUpdate(msg, partnerWallet, isOpenThread) {
+        const isIncomingUnread = msg.recipient === state.authedWallet && !isOpenThread;
+        const partnerName = msg.sender === state.authedWallet ? msg.recipientName : msg.senderName;
+
+        let thread = state.dmThreads.find(t => t.wallet === partnerWallet);
+        if (thread) {
+            thread.lastMessage = msg.body;
+            thread.lastTimestamp = msg.createdAt;
+            if (isIncomingUnread) thread.unread = (thread.unread || 0) + 1;
+            else if (isOpenThread) thread.unread = 0;
+        } else {
+            const friendRef = state.friends.find(f => f.wallet === partnerWallet);
+            state.dmThreads.unshift({
+                wallet: partnerWallet,
+                username: partnerName || (friendRef ? friendRef.username : shortWallet(partnerWallet)),
+                clubTag: friendRef ? friendRef.clubTag : null,
+                lastMessage: msg.body,
+                lastTimestamp: msg.createdAt,
+                unread: isIncomingUnread ? 1 : 0,
+                presence: friendRef ? friendRef.presence : { status: 'online' }
+            });
+        }
+        state.dmThreads.sort((a, b) => b.lastTimestamp - a.lastTimestamp);
+
+        const friendRow = state.friends.find(f => f.wallet === partnerWallet);
+        if (friendRow) {
+            if (isIncomingUnread) friendRow.unreadDms = (friendRow.unreadDms || 0) + 1;
+            else if (isOpenThread) friendRow.unreadDms = 0;
+        }
+
+        state.unreadDmTotal = state.dmThreads.reduce((sum, t) => sum + (t.unread || 0), 0);
+        renderDmThreads();
+        renderFriendsAndFollowing();
+        updateNotificationBadges();
+    }
+
     function openDmConversation(partnerWallet, partnerName) {
         if (!state.authedWallet) {
             notifyToast('Connect your wallet to send Direct Messages.', 'warn');
             return;
         }
         switchSocialTab('dms');
-        state.activeDmPartner = { wallet: partnerWallet.toLowerCase(), username: partnerName || shortWallet(partnerWallet) };
+        const cleanPartner = partnerWallet.toLowerCase();
+        state.activeDmPartner = { wallet: cleanPartner, username: partnerName || shortWallet(cleanPartner) };
         $('#dm-threads-view').addClass('hidden-element');
         $('#dm-chat-view').removeClass('hidden-element');
         $('#dm-chat-partner-name').text(state.activeDmPartner.username);
         $('#dm-chat-partner-status').text('Loading...');
         $('#dm-chat-messages').html('<div class="social-empty-state">Loading history...</div>');
-        sendSocial({ type: 'DM_HISTORY', targetWallet: partnerWallet });
+
+        // Optimistically clear unread badge for this thread
+        const thread = state.dmThreads.find(t => t.wallet === cleanPartner);
+        if (thread && thread.unread > 0) {
+            thread.unread = 0;
+            const fr = state.friends.find(f => f.wallet === cleanPartner);
+            if (fr) fr.unreadDms = 0;
+            state.unreadDmTotal = state.dmThreads.reduce((sum, t) => sum + (t.unread || 0), 0);
+            renderDmThreads();
+            renderFriendsAndFollowing();
+            updateNotificationBadges();
+        }
+
+        sendSocial({ type: 'DM_HISTORY', targetWallet: cleanPartner });
     }
 
     function renderDmHistory(data) {
@@ -906,7 +960,7 @@
     }
 
     // =========================================================================
-    // 6. PLAYER PROFILE DOSSIER MODAL
+    // 6. PLAYER PROFILE DOSSIER MODAL (NULL-SAFE)
     // =========================================================================
     function openPlayerProfile(walletOrUsername, isUsername = false) {
         if (!walletOrUsername) return;
@@ -968,7 +1022,7 @@
 
         const formWrap = $('#prof-form-pills').empty();
         if (p.recentForm && p.recentForm.length > 0) {
-            p.recentForm.forEach(res => formWrap.append(`<span class="form-pill ${res}">${res}</span>`));
+            p.recentForm.forEach(res => formWrap.append(`<span class="form-pill ${esc(res)}">${esc(res)}</span>`));
         } else {
             formWrap.html('<small style="color:#64748b;">No rated games yet</small>');
         }
@@ -1023,13 +1077,14 @@
         } else {
             p.recentGames.forEach((g, idx) => {
                 const stakeTag = g.isPaid && g.wagerEth > 0 ? ` • ${g.wagerEth} zkLTC` : '';
+                const safeReason = String(g.reason || 'completed').replace(/_/g, ' ');
                 gamesBox.append(`
                     <div class="prof-game-row">
                         <div>
-                            <span class="form-pill ${g.result}" style="margin-right:5px;">${g.result}</span>
-                            <strong>${esc(g.whiteName)}</strong> vs <strong>${esc(g.blackName)}</strong>
+                            <span class="form-pill ${esc(g.result || 'D')}" style="margin-right:5px;">${esc(g.result || 'D')}</span>
+                            <strong>${esc(g.whiteName || 'White')}</strong> vs <strong>${esc(g.blackName || 'Black')}</strong>
                             <div style="font-size:10px; color:#64748b; margin-top:2px;">
-                                ${esc(formatTimeControlLabel(g.timeControl))}${stakeTag} • ${esc(g.reason.replace(/_/g, ' '))} • ${timeAgo(g.timestamp)}
+                                ${esc(formatTimeControlLabel(g.timeControl))}${stakeTag} • ${esc(safeReason)} • ${timeAgo(g.timestamp)}
                             </div>
                         </div>
                         <div class="prof-game-actions">
@@ -1045,7 +1100,7 @@
     }
 
     // =========================================================================
-    // 7. 1-CLICK DIRECT CHALLENGES (FREE & WAGERED ZKLTC OVER WEBSOCKET)
+    // 7. 1-CLICK DIRECT CHALLENGES (PRE-SIGNED — ZERO PRIVATE KEY TRANSMISSION)
     // =========================================================================
     function openDirectChallengeModal(targetWallet, targetName) {
         if (!state.authedWallet) {
@@ -1092,6 +1147,8 @@
             : (timeControl === 'bullet' ? 0 : (timeControl === 'rapid' ? 2 : 1));
         const matchId = '0x' + Array.from(crypto.getRandomValues(new Uint8Array(32)))
             .map(b => b.toString(16).padStart(2, '0')).join('');
+
+        // Ephemeral key stays strictly in local memory and is NEVER sent over the wire
         const ephemeralWallet = ethers.Wallet.createRandom();
 
         try {
@@ -1105,7 +1162,14 @@
             notifyToast('Escrowing wager on LitVM...', 'info');
             await tx.wait();
 
-            // Immediately persist locally & on server so refreshing/disconnecting NEVER loses this stake
+            // Pre-sign specifically for the target opponent's wallet; discard ephemeral key immediately after
+            const targetChecksummed = ethers.utils.getAddress(state.dcTarget.wallet);
+            const messageHash = ethers.utils.solidityKeccak256(
+                ['address', 'bytes32'],
+                [targetChecksummed, matchId]
+            );
+            const challengeSignature = await ephemeralWallet.signMessage(ethers.utils.arrayify(messageHash));
+
             registerPendingClaimLocalAndServer({
                 kind: 'challenge_refund',
                 matchId,
@@ -1123,7 +1187,7 @@
                 isPaid: true,
                 stake: stake.toString(),
                 matchId,
-                ephemeralPrivateKey: ephemeralWallet.privateKey
+                challengeSignature
             });
             $('#direct-challenge-modal').addClass('hidden-element');
             notifyToast(`Wagered challenge (${stake} zkLTC) sent to ${state.dcTarget.username}!`, 'success');
@@ -1132,6 +1196,39 @@
         } finally {
             $('#btn-dc-send').prop('disabled', false).text('Send Challenge');
         }
+    }
+
+    function clearIncomingCountdown() {
+        if (state.incomingCountdownTimer) {
+            clearInterval(state.incomingCountdownTimer);
+            state.incomingCountdownTimer = null;
+        }
+    }
+
+    function clearOutgoingCountdown() {
+        if (state.outgoingCountdownTimer) {
+            clearInterval(state.outgoingCountdownTimer);
+            state.outgoingCountdownTimer = null;
+        }
+    }
+
+    function startBannerCountdown(slot, selector, expiresAt, onZero) {
+        if (slot === 'incoming') clearIncomingCountdown();
+        else clearOutgoingCountdown();
+
+        const tick = () => {
+            const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+            $(selector).text(`${left}s`);
+            if (left <= 0) {
+                if (slot === 'incoming') clearIncomingCountdown();
+                else clearOutgoingCountdown();
+                if (onZero) onZero();
+            }
+        };
+        tick();
+        const handle = setInterval(tick, 500);
+        if (slot === 'incoming') state.incomingCountdownTimer = handle;
+        else state.outgoingCountdownTimer = handle;
     }
 
     function renderIncomingChallengeBanner(ch) {
@@ -1156,7 +1253,7 @@
             </div>
         `);
 
-        startBannerCountdown('#inc-ch-timer', ch.expiresAt, () => {
+        startBannerCountdown('incoming', '#inc-ch-timer', ch.expiresAt, () => {
             $('#incoming-challenge-banner').addClass('hidden-element').empty();
             state.activeIncomingChallenge = null;
             updateNotificationBadges();
@@ -1179,7 +1276,7 @@
             </div>
         `);
 
-        startBannerCountdown('#out-ch-timer', ch.expiresAt, () => {
+        startBannerCountdown('outgoing', '#out-ch-timer', ch.expiresAt, () => {
             if (!ch.isPaid) {
                 $('#outgoing-challenge-banner').addClass('hidden-element').empty();
                 state.activeOutgoingChallenge = null;
@@ -1188,6 +1285,7 @@
     }
 
     function renderRefundPromptBanner(matchId, reasonText, stakeAmount = null) {
+        clearOutgoingCountdown();
         const amtLabel = stakeAmount ? ` (${esc(stakeAmount)} zkLTC)` : '';
         $('#outgoing-challenge-banner').removeClass('hidden-element').html(`
             <div class="challenge-banner-row">
@@ -1201,20 +1299,6 @@
                 <button id="btn-dc-refund-dismiss" class="btn-secondary">Save for Later</button>
             </div>
         `);
-    }
-
-    function startBannerCountdown(selector, expiresAt, onZero) {
-        if (state.challengeCountdownTimer) clearInterval(state.challengeCountdownTimer);
-        const tick = () => {
-            const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
-            $(selector).text(`${left}s`);
-            if (left <= 0) {
-                clearInterval(state.challengeCountdownTimer);
-                if (onZero) onZero();
-            }
-        };
-        tick();
-        state.challengeCountdownTimer = setInterval(tick, 500);
     }
 
     async function acceptActiveIncomingChallenge() {
@@ -1232,8 +1316,17 @@
             notifyToast('Connect your wallet to accept a wagered challenge.', 'warn');
             return;
         }
-        if (!ch.ephemeralPrivateKey || !ch.matchId) {
-            notifyToast('Missing challenge signature key.', 'error');
+
+        let signature = ch.challengeSignature || null;
+        if (!signature && ch.ephemeralPrivateKey && ch.matchId) {
+            // Backward-compatible fallback if connected to a legacy server instance
+            const localEph = new ethers.Wallet(ch.ephemeralPrivateKey);
+            const messageHash = ethers.utils.solidityKeccak256(['address', 'bytes32'], [ctx.wallet, ch.matchId]);
+            signature = await localEph.signMessage(ethers.utils.arrayify(messageHash));
+        }
+
+        if (!signature || !ch.matchId) {
+            notifyToast('Missing challenge authorization signature.', 'error');
             return;
         }
 
@@ -1242,9 +1335,6 @@
             if (typeof window.getOrCreateDelegatedSession === 'function') {
                 await window.getOrCreateDelegatedSession(ctx.wallet, ctx.signer);
             }
-            const localEph = new ethers.Wallet(ch.ephemeralPrivateKey);
-            const messageHash = ethers.utils.solidityKeccak256(['address', 'bytes32'], [ctx.wallet, ch.matchId]);
-            const signature = await localEph.signMessage(ethers.utils.arrayify(messageHash));
 
             const tx = await ctx.contract.joinChallenge(ch.matchId, signature, {
                 value: ethers.utils.parseEther(ch.stake.toString())
@@ -1278,7 +1368,6 @@
             state.activeOutgoingChallenge = null;
             if (getBridge().refreshClaimableBalance) getBridge().refreshClaimableBalance(true);
         } catch (err) {
-            // Re-verify on-chain in case it was already refunded or accepted in another tab
             await verifyPendingClaimsOnChain();
             notifyToast('Refund failed: ' + (err.reason || err.message), 'error');
         } finally {
@@ -1319,7 +1408,7 @@
 
             case 'SOCIAL_AUTH_OK':
                 state.authedWallet = data.wallet;
-                state.nonce = null; // Nonce consumed & rotated server-side
+                state.nonce = null;
                 if (state.authRetryTimer) {
                     clearTimeout(state.authRetryTimer);
                     state.authRetryTimer = null;
@@ -1425,7 +1514,8 @@
                 return true;
 
             case 'DIRECT_CHALLENGE_ACCEPTED':
-                if (state.challengeCountdownTimer) clearInterval(state.challengeCountdownTimer);
+                clearIncomingCountdown();
+                clearOutgoingCountdown();
                 $('#incoming-challenge-banner, #outgoing-challenge-banner').addClass('hidden-element').empty();
                 state.activeIncomingChallenge = null;
                 state.activeOutgoingChallenge = null;
@@ -1439,7 +1529,7 @@
                 return true;
 
             case 'DIRECT_CHALLENGE_DECLINED':
-                if (state.challengeCountdownTimer) clearInterval(state.challengeCountdownTimer);
+                clearOutgoingCountdown();
                 state.activeOutgoingChallenge = null;
                 if (data.isPaid && data.matchId) {
                     playNotifSound();
@@ -1459,13 +1549,14 @@
                 return true;
 
             case 'DIRECT_CHALLENGE_EXPIRED':
-                if (state.challengeCountdownTimer) clearInterval(state.challengeCountdownTimer);
                 if (state.activeIncomingChallenge && state.activeIncomingChallenge.challengeId === data.challengeId) {
+                    clearIncomingCountdown();
                     $('#incoming-challenge-banner').addClass('hidden-element').empty();
                     state.activeIncomingChallenge = null;
                     updateNotificationBadges();
                 }
                 if (state.activeOutgoingChallenge && state.activeOutgoingChallenge.challengeId === data.challengeId) {
+                    clearOutgoingCountdown();
                     state.activeOutgoingChallenge = null;
                     if (data.isPaid && data.matchId) {
                         playNotifSound();
@@ -1483,7 +1574,6 @@
                         notifyToast('Direct challenge expired.', 'info');
                     }
                 } else if (data.isPaid && data.matchId && data.toName) {
-                    // Handles expiry even if outgoing banner was already dismissed or page refreshed
                     registerPendingClaimLocalAndServer({
                         kind: 'challenge_refund',
                         matchId: data.matchId,
@@ -1512,7 +1602,8 @@
                     playNotifSound();
                     notifyToast(`💬 ${msg.senderName}: ${msg.body.slice(0, 60)}`, 'info');
                 }
-                sendSocial({ type: 'FRIENDS_SYNC_REQUEST' });
+                // Incremental state update — avoids full-graph FRIENDS_SYNC storm on every message
+                applyIncrementalDmUpdate(msg, partnerWallet, isOpenThread);
                 return true;
             }
 
@@ -1795,6 +1886,7 @@
         $(document).on('click', '#btn-inc-ch-accept', acceptActiveIncomingChallenge);
         $(document).on('click', '#btn-inc-ch-decline', () => {
             if (!state.activeIncomingChallenge) return;
+            clearIncomingCountdown();
             sendSocial({ type: 'DIRECT_CHALLENGE_RESPOND', challengeId: state.activeIncomingChallenge.challengeId, accepted: false });
             $('#incoming-challenge-banner').addClass('hidden-element').empty();
             state.activeIncomingChallenge = null;
@@ -1804,6 +1896,7 @@
         $(document).on('click', '#btn-out-ch-cancel', async () => {
             const ch = state.activeOutgoingChallenge;
             if (!ch) return;
+            clearOutgoingCountdown();
             sendSocial({ type: 'DIRECT_CHALLENGE_CANCEL', challengeId: ch.challengeId });
             if (ch.isPaid && ch.matchId) {
                 await refundStakedChallenge(ch.matchId);
@@ -1927,7 +2020,6 @@
                 updateNotificationBadges();
                 return;
             }
-            // Load locally cached claims immediately and verify them on-chain
             mergeClaims(wallet, []);
             updateNotificationBadges();
             setTimeout(() => verifyPendingClaimsOnChain(), 600);
@@ -1941,8 +2033,6 @@
         },
         verifyPendingClaimsOnChain,
         onUsernameRegistered() {
-            // Reopen the lobby socket cleanly so the server sends a fresh SOCIAL_HELLO nonce
-            // and re-reads the newly claimed on-chain handle from UsernameRegistry.
             const sock = getSocket();
             state.authedWallet = null;
             state.nonce = null;
@@ -1965,7 +2055,6 @@
         bindDomEvents();
         setupPresenceTrackers();
 
-        // Refresh safety net: if wallet auto-reconnected right before/after SOCIAL_HELLO
         setTimeout(() => { if (!state.authedWallet) attemptSocialAuth(); }, 900);
         setTimeout(() => { if (!state.authedWallet) attemptSocialAuth(); }, 2500);
     });
