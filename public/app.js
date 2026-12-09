@@ -103,7 +103,7 @@ const LEGACY_DELEGATE_PREFIX = 'litchess_delegate_auth_';
 const VAULT_DELEGATE_PREFIX = 'litchess_vault_key_';
 const DELEGATE_TTL_MS = 24 * 60 * 60 * 1000;
 
-var CONTRACT_ADDRESS = "0xd5CD3c90eBF65052711a9d3215C71eb1a5f73CAE";
+var CONTRACT_ADDRESS = "0xb70B81A22cb63456c9f612B8F4d4082225F6afc4";
 var USERNAME_REGISTRY_ADDRESS = "0x7ff44d488B5e75adF4ba35B9fbAca68ce9BE92AE";
 var ACTIVE_CHAIN_ID = 4441;
 var contractSupportsV2Vault = false;
@@ -277,8 +277,11 @@ class SoundManager {
     constructor() {
         this.audioCtx = null;
         this.buffers = {};
+        this.rawBuffers = {};
+        this.decoding = {};
         this.enabled = true;
         this.volume = 0.55;
+        this._unlockBound = false;
     }
 
     init() {
@@ -286,19 +289,98 @@ class SoundManager {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
             if (AudioContextClass) this.audioCtx = new AudioContextClass();
         }
-        if (this.audioCtx && this.audioCtx.state === 'suspended') {
-            this.audioCtx.resume();
+        if (this.audioCtx && (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted')) {
+            this.audioCtx.resume().catch(() => {});
         }
     }
 
-    async loadSound(name, url) {
-        try {
-            const response = await fetch(url);
-            if (!response.ok) return;
+    bindUnlockListeners() {
+        if (this._unlockBound) return;
+        this._unlockBound = true;
+        const unlock = () => {
             this.init();
-            const arrayBuffer = await response.arrayBuffer();
-            this.buffers[name] = await this.audioCtx.decodeAudioData(arrayBuffer);
-        } catch (_) {}
+            if (this.audioCtx) {
+                if (this.audioCtx.state === 'suspended' || this.audioCtx.state === 'interrupted') {
+                    this.audioCtx.resume().catch(() => {});
+                }
+                this.decodeAllPending();
+            }
+        };
+        ['pointerdown', 'touchstart', 'touchend', 'click', 'keydown'].forEach(evt => {
+            window.addEventListener(evt, unlock, { passive: true });
+        });
+    }
+
+    async loadSound(name, urls) {
+        const candidates = Array.isArray(urls) ? urls : [urls];
+        for (const url of candidates) {
+            try {
+                const response = await fetch(url);
+                if (!response.ok) continue;
+                const arrayBuffer = await response.arrayBuffer();
+                if (!arrayBuffer || arrayBuffer.byteLength === 0) continue;
+                this.rawBuffers[name] = arrayBuffer;
+                if (this.audioCtx) {
+                    this._decodeOne(name);
+                }
+                return;
+            } catch (_) {}
+        }
+    }
+
+    _decodeOne(name) {
+        if (!this.audioCtx || this.buffers[name] || this.decoding[name] || !this.rawBuffers[name]) {
+            return Promise.resolve(this.buffers[name] || null);
+        }
+        const copy = this.rawBuffers[name].slice(0);
+        const promise = new Promise((resolve) => {
+            try {
+                const maybePromise = this.audioCtx.decodeAudioData(
+                    copy,
+                    (decoded) => {
+                        this.buffers[name] = decoded;
+                        delete this.decoding[name];
+                        resolve(decoded);
+                    },
+                    () => {
+                        delete this.decoding[name];
+                        resolve(null);
+                    }
+                );
+                if (maybePromise && typeof maybePromise.then === 'function') {
+                    maybePromise.then((decoded) => {
+                        if (decoded) this.buffers[name] = decoded;
+                        delete this.decoding[name];
+                        resolve(decoded || null);
+                    }).catch(() => {
+                        delete this.decoding[name];
+                        resolve(null);
+                    });
+                }
+            } catch (_) {
+                delete this.decoding[name];
+                resolve(null);
+            }
+        });
+        this.decoding[name] = promise;
+        return promise;
+    }
+
+    decodeAllPending() {
+        Object.keys(this.rawBuffers).forEach((name) => {
+            if (!this.buffers[name]) this._decodeOne(name);
+        });
+    }
+
+    _playBuffer(buffer) {
+        if (!this.audioCtx || !buffer) return;
+        const source = this.audioCtx.createBufferSource();
+        source.buffer = buffer;
+        const gainNode = this.audioCtx.createGain();
+        gainNode.gain.value = this.volume;
+        source.connect(gainNode);
+        gainNode.connect(this.audioCtx.destination);
+        source.start(0);
     }
 
     play(name) {
@@ -307,17 +389,25 @@ class SoundManager {
         if (!this.audioCtx) return;
 
         if (this.buffers[name]) {
-            const source = this.audioCtx.createBufferSource();
-            source.buffer = this.buffers[name];
-            const gainNode = this.audioCtx.createGain();
-            gainNode.gain.value = this.volume;
-            source.connect(gainNode);
-            gainNode.connect(this.audioCtx.destination);
-            source.start(0);
+            this._playBuffer(this.buffers[name]);
             return;
         }
 
+        // If MP3 bytes are already fetched but not yet decoded, decode and play MP3 immediately
+        if (this.rawBuffers[name]) {
+            this._decodeOne(name).then((decoded) => {
+                if (decoded) this._playBuffer(decoded);
+                else this._playSynth(name);
+            });
+            return;
+        }
+
+        this._playSynth(name);
+    }
+
+    _playSynth(name) {
         const ctx = this.audioCtx;
+        if (!ctx) return;
         const now = ctx.currentTime;
 
         if (name === 'move') {
@@ -1368,7 +1458,7 @@ function syncClocksFromServerPayload(data) {
 }
 
 function sendTimeoutClaimIfDue() {
-    if (currentMode === 'solo' || gameResultSettled || !isMatchActive) return;
+    if (currentMode === 'solo' || isSpectator || gameResultSettled || !isMatchActive) return;
     if (game.history().length < 2) return;
     const now = Date.now();
     if (now - lastTimeoutClaimAt < 800) return;
@@ -1622,6 +1712,11 @@ function strengthenReconnection() {
         showToast("No active match to reconnect to.", "warn");
         return;
     }
+    if (isSpectator) {
+        connectSpectatorSocket(activeMatchId);
+        appendSystemMessage("🔄 Re-synchronizing live spectator feed...", false);
+        return;
+    }
     establishP2PConnection(activeMatchId, true, true);
     appendSystemMessage("🔄 Re-synchronizing board & clocks with Oracle...", false);
 }
@@ -1843,6 +1938,40 @@ async function acceptPendingPaidChallenge() {
     }
 }
 
+function connectSpectatorSocket(matchId) {
+    closeP2PSocketCleanly();
+    const sock = new WebSocket(WS_URL);
+    p2pSocket = sock;
+    sock._matchId = matchId;
+    sock.onopen = function () {
+        sock.send(JSON.stringify({
+            type: 'JOIN_ROOM',
+            matchId: matchId,
+            spectate: true,
+            username: myUsername,
+            wallet: userWalletAddress || null,
+            guestId: myGuestId
+        }));
+    };
+    sock.onmessage = function (event) {
+        try {
+            handleStandardP2PMessage(JSON.parse(event.data), false);
+        } catch (_) {}
+    };
+    sock.onclose = function () {
+        if (sock._intentionalClose) return;
+        if (isSpectator && activeMatchId === matchId && !gameResultSettled) {
+            if (p2pReconnectTimer) clearTimeout(p2pReconnectTimer);
+            p2pReconnectTimer = setTimeout(() => {
+                p2pReconnectTimer = null;
+                if (isSpectator && activeMatchId === matchId && !gameResultSettled) {
+                    connectSpectatorSocket(matchId);
+                }
+            }, 1800);
+        }
+    };
+}
+
 function spectateMatchById(matchId) {
     if (!matchId) return;
     if (isMatchActive && !gameResultSettled && !isSpectator) {
@@ -1852,6 +1981,9 @@ function spectateMatchById(matchId) {
     resetMatchEnvironment();
     activeMatchId = matchId;
     isSpectator = true;
+    isMatchActive = true;
+    isAnalysisMode = false;
+    gameResultSettled = false;
     myAssignedColor = 'w';
     $('#home-view-container').addClass('hidden-element');
     $('#arena-app-wrapper').removeClass('hidden-element');
@@ -1860,27 +1992,14 @@ function spectateMatchById(matchId) {
     reapplyBoardHighlights();
     updateFloatingControls();
 
-    closeP2PSocketCleanly();
-    p2pSocket = new WebSocket(WS_URL);
-    p2pSocket._matchId = matchId;
-    p2pSocket.onopen = function () {
-        p2pSocket.send(JSON.stringify({
-            type: 'JOIN_ROOM',
-            matchId: matchId,
-            spectate: true,
-            username: myUsername,
-            wallet: userWalletAddress || null,
-            guestId: myGuestId
-        }));
-    };
-    p2pSocket.onmessage = function (event) {
-        handleStandardP2PMessage(JSON.parse(event.data), false);
-    };
+    connectSpectatorSocket(matchId);
 }
 window.spectateMatchById = spectateMatchById;
 
 function enterSpectatorMode() {
     isSpectator = true;
+    isMatchActive = !gameResultSettled;
+    isAnalysisMode = false;
     myAssignedColor = 'w';
     if (board) {
         board.orientation('white');
@@ -1888,7 +2007,7 @@ function enterSpectatorMode() {
     }
     $('#spectator-banner').removeClass('hidden-element');
     $('#match-settings-box').addClass('hidden-element');
-    $('#analysis-moves-panel').removeClass('hidden-element');
+    $('#analysis-moves-panel, #analysis-controls').removeClass('hidden-element');
     $('#live-action-controls, #post-game-controls').addClass('hidden-element');
 
     $('#combat-chat-heading').text('👁️ Spectator Lounge (Railbird Chat)');
@@ -3134,6 +3253,8 @@ function handleStandardP2PMessage(data, isRestored = false) {
             syncClocksFromServerPayload(data);
 
             if (isSpectator) {
+                isMatchActive = !data.gameEnded;
+                if (data.gameEnded) gameResultSettled = true;
                 spectatorWhiteName = data.whiteUsername || 'White';
                 spectatorBlackName = data.blackUsername || 'Black';
                 opponentWallet = data.blackWallet || null;
@@ -3276,11 +3397,13 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 if (!oppMove) { strengthenReconnection(); break; }
 
                 syncClocksFromServerPayload(data);
-                clearSquareSelection();
-                highlightLastMove(data.from, data.to);
-                board.position(game.fen());
-                updateCheckHighlight();
-                updateCapturedPiecesAndMaterial();
+                if (!isSpectator || !isAnalysisMode) {
+                    clearSquareSelection();
+                    highlightLastMove(data.from, data.to);
+                    board.position(game.fen());
+                    updateCheckHighlight();
+                    updateCapturedPiecesAndMaterial();
+                }
                 renderLiveMoveNotation();
                 EventBus.emit('moveMade', { captured: captured || !!(oppMove.flags && oppMove.flags.includes('e')) });
                 if (oppMove.flags && (oppMove.flags.includes('k') || oppMove.flags.includes('q'))) EventBus.emit('castle');
@@ -4199,6 +4322,19 @@ function setupAnalysisNavigation() {
 
     $('#btn-nav-last').click(() => {
         if (!gameResultSettled && !isSpectator) return;
+        if (isSpectator && !gameResultSettled) {
+            isAnalysisMode = false;
+            analysisCurrentIndex = analysisMovesList.length - 1;
+            board.position(game.fen(), false);
+            clearSquareSelection();
+            const lm = game.history({ verbose: true }).pop();
+            if (lm) highlightLastMove(lm.from, lm.to);
+            else clearMoveHighlights();
+            updateCheckHighlight();
+            updateCapturedPiecesAndMaterial();
+            renderLiveMoveNotation();
+            return;
+        }
         isAnalysisMode = true;
         if (analysisMovesList.length > 0) {
             analysisCurrentIndex = analysisMovesList.length - 1;
@@ -4425,8 +4561,9 @@ $(document).ready(function () {
         }
     }, 45000);
 
+    soundManager.bindUnlockListeners();
     ['move', 'capture', 'check', 'castle', 'promotion', 'notification', 'gameStart', 'gameEnd'].forEach(s => {
-        soundManager.loadSound(s, `sounds/${s}.mp3`);
+        soundManager.loadSound(s, [`public/sounds/${s}.mp3`, `sounds/${s}.mp3`]);
     });
 
     if (window.ethereum && window.ethereum.on) {
