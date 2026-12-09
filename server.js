@@ -586,9 +586,30 @@ function normalizeGuestId(rawGuestId, fallbackSessionId) {
 // 3. HARDENED HTTP STATIC SERVER + /api/config + WEBSOCKET SERVER
 // =====================================================================
 const PORT = parseInt(process.env.PORT || '8080', 10);
-const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
+
+function normalizeOrigin(raw) {
+    if (!raw) return '';
+    let s = String(raw).trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '').toLowerCase();
+    if (s && !s.startsWith('http://') && !s.startsWith('https://')) {
+        s = 'https://' + s;
+    }
+    return s;
+}
+
+const allowedOriginsSet = new Set(
+    (process.env.ALLOWED_ORIGINS || '')
+        .split(',')
+        .map(normalizeOrigin)
+        .filter(Boolean)
+);
+if (process.env.RENDER_EXTERNAL_URL && allowedOriginsSet.size > 0) {
+    allowedOriginsSet.add(normalizeOrigin(process.env.RENDER_EXTERNAL_URL));
+}
+const ALLOWED_ORIGINS = [...allowedOriginsSet];
 if (ALLOWED_ORIGINS.length === 0) {
-    console.log('[SECURITY] ALLOWED_ORIGINS not set – set ALLOWED_ORIGINS=https://your-domain.com in production.');
+    console.log('[SECURITY] ALLOWED_ORIGINS not set – accepting connections from any Origin.');
+} else {
+    console.log('[SECURITY] Normalized ALLOWED_ORIGINS:', ALLOWED_ORIGINS.join(', '));
 }
 
 const MAX_CONN_PER_IP = 30;
@@ -629,12 +650,14 @@ const MIME_TYPES = {
     '.svg': 'image/svg+xml',
     '.mp3': 'audio/mpeg',
     '.wav': 'audio/wav',
+    '.ogg': 'audio/ogg',
     '.ico': 'image/x-icon'
 };
 
 const PUBLIC_ROOT = path.resolve(__dirname, 'public');
+const SOUNDS_ROOT = path.resolve(__dirname, 'sounds');
 const ALLOWED_ROOT_FILES = new Set(['index.html', 'style.css', 'hero-bg.jpg', 'favicon.ico']);
-const ALLOWED_PUBLIC_EXTS = new Set(['.html', '.css', '.js', '.png', '.jpg', '.jpeg', '.svg', '.mp3', '.wav', '.ico']);
+const ALLOWED_PUBLIC_EXTS = new Set(['.html', '.css', '.js', '.png', '.jpg', '.jpeg', '.svg', '.mp3', '.wav', '.ogg', '.ico']);
 
 const SECURITY_HEADERS = {
     'X-Content-Type-Options': 'nosniff',
@@ -647,6 +670,7 @@ const SECURITY_HEADERS = {
         "worker-src 'self' blob:",
         "style-src 'self' 'unsafe-inline' https://unpkg.com",
         "img-src 'self' data: https://chessboardjs.com https://raw.githubusercontent.com",
+        "media-src 'self' data: blob:",
         "connect-src 'self' ws: wss: https://rpc.testnet.liteforge.zeeve.net https://*.zeeve.net https://arweave.net https://*.arweave.net",
         "font-src 'self' data:",
         "object-src 'none'",
@@ -679,6 +703,14 @@ function resolveSafeStaticFile(rawUrl) {
         const candidate = path.resolve(__dirname, relPath);
         if (candidate.startsWith(PUBLIC_ROOT + path.sep)) return candidate;
         return null;
+    }
+
+    // Allow root ./sounds/ directory cleanly (falling back to ./public/sounds/ if moved)
+    if (relPath.startsWith('sounds/')) {
+        const rootSoundCandidate = path.resolve(__dirname, relPath);
+        if (rootSoundCandidate.startsWith(SOUNDS_ROOT + path.sep) && fs.existsSync(rootSoundCandidate)) {
+            return rootSoundCandidate;
+        }
     }
 
     const publicCandidate = path.resolve(PUBLIC_ROOT, relPath);
@@ -740,14 +772,23 @@ const httpServer = http.createServer((req, res) => {
     });
 });
 
-httpServer.headersTimeout = 10000;
-httpServer.requestTimeout = 15000;
+// Keep headersTimeout & keepAliveTimeout without setting a short requestTimeout
+// (short requestTimeout can sever long-lived WebSocket upgrades on Node 18-22)
+httpServer.headersTimeout = 15000;
 httpServer.keepAliveTimeout = 65000;
 
 const server = new WebSocket.Server({
     server: httpServer,
     maxPayload: 64 * 1024,
-    verifyClient: (info) => ALLOWED_ORIGINS.length === 0 || ALLOWED_ORIGINS.includes(info.origin)
+    verifyClient: (info) => {
+        if (ALLOWED_ORIGINS.length === 0) return true;
+        const incoming = normalizeOrigin(info.origin || '');
+        const ok = incoming && allowedOriginsSet.has(incoming);
+        if (!ok) {
+            console.warn(`[SECURITY] Blocked WS handshake from Origin="${info.origin || ''}" (allowed: ${ALLOWED_ORIGINS.join(', ')})`);
+        }
+        return ok;
+    }
 });
 
 function checkRateLimit(ws) {
@@ -1925,6 +1966,7 @@ server.on('connection', (ws, req) => {
     const ip = (process.env.TRUST_PROXY ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '') || req.socket.remoteAddress;
     const nConn = (connsPerIp.get(ip) || 0) + 1;
     if (nConn > MAX_CONN_PER_IP) {
+        console.warn(`[SECURITY] IP ${ip} exceeded MAX_CONN_PER_IP (${MAX_CONN_PER_IP}). Ensure TRUST_PROXY=1 on Render.`);
         ws.close(1013, 'Too many connections from this IP');
         return;
     }
