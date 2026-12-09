@@ -103,7 +103,7 @@ const LEGACY_DELEGATE_PREFIX = 'litchess_delegate_auth_';
 const VAULT_DELEGATE_PREFIX = 'litchess_vault_key_';
 const DELEGATE_TTL_MS = 24 * 60 * 60 * 1000;
 
-var CONTRACT_ADDRESS = "0xb70B81A22cb63456c9f612B8F4d4082225F6afc4";
+var CONTRACT_ADDRESS = "0xd5CD3c90eBF65052711a9d3215C71eb1a5f73CAE";
 var USERNAME_REGISTRY_ADDRESS = "0x7ff44d488B5e75adF4ba35B9fbAca68ce9BE92AE";
 var ACTIVE_CHAIN_ID = 4441;
 var contractSupportsV2Vault = false;
@@ -2130,72 +2130,296 @@ function setupUsernameModalHandlers() {
     });
 }
 
-async function autoReconnectWallet() {
-    if (typeof window.ethereum === 'undefined') return;
+// Universal EIP-6963 Multi-Wallet Discovery (MetaMask, Rabby, OKX, Trust, Coinbase, Phantom, Bitget, Rainbow, Brave, etc.)
+const discoveredEip6963Wallets = new Map();
+const SELECTED_WALLET_RDNS_KEY = 'litchess_selected_wallet_rdns';
+var activeInjectedProvider = null;
+
+function initEip6963WalletDiscovery() {
+    if (typeof window === 'undefined' || window._litchessEip6963Bound) return;
+    window._litchessEip6963Bound = true;
+    window.addEventListener('eip6963:announceProvider', (event) => {
+        const detail = event && event.detail;
+        if (!detail || !detail.provider || !detail.info) return;
+        const key = detail.info.rdns || detail.info.uuid || detail.info.name;
+        if (key) {
+            discoveredEip6963Wallets.set(key, detail);
+        }
+    });
     try {
-        const accounts = await window.ethereum.request({ method: 'eth_accounts' });
-        if (accounts.length > 0) {
-            userWalletAddress = accounts[0].toLowerCase();
-            const provider = new ethers.providers.Web3Provider(window.ethereum);
-            signer = provider.getSigner();
-            web3Provider = provider;
-            chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
+        window.dispatchEvent(new Event('eip6963:requestProvider'));
+    } catch (_) {}
+}
+initEip6963WalletDiscovery();
 
-            const truncated = userWalletAddress.slice(0, 6) + "..." + userWalletAddress.slice(-4);
-            $('#wallet-address').text(truncated);
-            $('#btn-connect-wallet-landing').text(`❌ DISCONNECT (${truncated})`).addClass('btn-wallet-disconnect');
-            $('#btn-connect-wallet-arena').text('Disconnect').addClass('btn-wallet-disconnect');
+function getAvailableEvmWallets() {
+    try { window.dispatchEvent(new Event('eip6963:requestProvider')); } catch (_) {}
+    const list = [];
+    const seenProviders = new Set();
 
-            if (window.LitSocial && typeof window.LitSocial.onWalletChanged === 'function') {
-                window.LitSocial.onWalletChanged(userWalletAddress);
+    discoveredEip6963Wallets.forEach((detail) => {
+        if (detail && detail.provider && !seenProviders.has(detail.provider)) {
+            seenProviders.add(detail.provider);
+            list.push({
+                id: detail.info.rdns || detail.info.uuid || detail.info.name,
+                name: detail.info.name || 'Web3 Wallet',
+                icon: detail.info.icon || '',
+                provider: detail.provider
+            });
+        }
+    });
+
+    // Standard EIP-1193 multi-provider array fallback (e.g., Coinbase + MetaMask legacy injection)
+    if (typeof window !== 'undefined' && window.ethereum) {
+        if (Array.isArray(window.ethereum.providers) && window.ethereum.providers.length > 0) {
+            window.ethereum.providers.forEach((p, idx) => {
+                if (p && !seenProviders.has(p)) {
+                    seenProviders.add(p);
+                    let guessedName = 'EVM Wallet';
+                    if (p.isMetaMask) guessedName = 'MetaMask';
+                    else if (p.isCoinbaseWallet) guessedName = 'Coinbase Wallet';
+                    else if (p.isRabby) guessedName = 'Rabby Wallet';
+                    else if (p.isTrust || p.isTrustWallet) guessedName = 'Trust Wallet';
+                    else if (p.isOKExWallet || p.isOkxWallet) guessedName = 'OKX Wallet';
+                    else if (p.isBitKeep || p.isBitget) guessedName = 'Bitget Wallet';
+                    else if (p.isPhantom) guessedName = 'Phantom';
+                    else if (p.isBraveWallet) guessedName = 'Brave Wallet';
+                    list.push({ id: `injected_${idx}_${guessedName.toLowerCase()}`, name: guessedName, icon: '', provider: p });
+                }
+            });
+        } else if (!seenProviders.has(window.ethereum)) {
+            seenProviders.add(window.ethereum);
+            list.push({ id: 'window_ethereum', name: 'Browser Web3 Wallet', icon: '', provider: window.ethereum });
+        }
+    }
+
+    // Legacy mobile in-app browser fallback if window.ethereum wasn't injected
+    if (list.length === 0 && typeof window !== 'undefined') {
+        const legacyCandidates = [
+            { id: 'okxwallet', name: 'OKX Wallet', provider: window.okxwallet },
+            { id: 'trustwallet', name: 'Trust Wallet', provider: window.trustwallet },
+            { id: 'phantom_eth', name: 'Phantom', provider: window.phantom && window.phantom.ethereum },
+            { id: 'bitget_eth', name: 'Bitget Wallet', provider: window.bitkeep && window.bitkeep.ethereum }
+        ];
+        legacyCandidates.forEach((c) => {
+            if (c.provider && typeof c.provider.request === 'function' && !seenProviders.has(c.provider)) {
+                seenProviders.add(c.provider);
+                list.push({ id: c.id, name: c.name, icon: '', provider: c.provider });
             }
+        });
+    }
+    return list;
+}
 
-            await detectContractExtendedTimeControls(chessContractInstance);
-            await refreshVaultStatus();
-            await fetchAndSetUsername();
-            await checkClaimablePayoutBalance();
-            setupGlobalMatchListener();
+function getInjectedEthereumProvider() {
+    if (activeInjectedProvider) return activeInjectedProvider;
+    const wallets = getAvailableEvmWallets();
+    if (wallets.length === 0) return null;
+    try {
+        const savedId = sessionStorage.getItem(SELECTED_WALLET_RDNS_KEY);
+        if (savedId) {
+            const matched = wallets.find(w => w.id === savedId);
+            if (matched) return matched.provider;
         }
     } catch (_) {}
+    return wallets[0].provider;
+}
+
+function bindProviderLifecycleListeners(ethProvider) {
+    if (!ethProvider || typeof ethProvider.on !== 'function' || ethProvider._litchessListenersBound) return;
+    ethProvider._litchessListenersBound = true;
+    ethProvider.on('accountsChanged', () => location.reload());
+    ethProvider.on('chainChanged', () => location.reload());
+}
+
+function promptWalletPickerModal(wallets) {
+    return new Promise((resolve) => {
+        $('#lit-wallet-picker-modal').remove();
+        const modal = $(`
+            <div id="lit-wallet-picker-modal" class="promotion-backdrop" style="z-index: 9999;">
+                <div class="promotion-card" style="max-width: 360px; width: 92%; text-align: left;">
+                    <div class="promotion-title" style="margin-bottom: 12px; text-align: center;">Select Web3 Wallet</div>
+                    <div id="lit-wallet-picker-list" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px;"></div>
+                    <button type="button" id="lit-wallet-picker-cancel" class="btn-secondary promo-cancel-btn" style="width: 100%;">Cancel</button>
+                </div>
+            </div>
+        `);
+
+        const listEl = modal.find('#lit-wallet-picker-list');
+        wallets.forEach((w) => {
+            const iconHtml = w.icon
+                ? `<img src="${sanitizeHTML(w.icon)}" alt="" style="width:24px;height:24px;border-radius:6px;object-fit:contain;" />`
+                : `<span style="font-size:18px;">🔗</span>`;
+            const btn = $(`
+                <button type="button" class="btn-secondary" style="display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;justify-content:flex-start;font-weight:600;">
+                    ${iconHtml}
+                    <span>${sanitizeHTML(w.name)}</span>
+                </button>
+            `);
+            btn.click(() => {
+                modal.remove();
+                resolve(w);
+            });
+            listEl.append(btn);
+        });
+
+        modal.find('#lit-wallet-picker-cancel').click(() => { modal.remove(); resolve(null); });
+        modal.click(function (e) { if (e.target === this) { modal.remove(); resolve(null); } });
+        $('body').append(modal);
+    });
+}
+
+const LITEFORGE_NETWORK_PARAMS = {
+    chainName: 'LitVM LiteForge Testnet',
+    nativeCurrency: { name: 'zkLTC', symbol: 'zkLTC', decimals: 18 },
+    rpcUrls: ['https://rpc.testnet.liteforge.zeeve.net'],
+    blockExplorerUrls: ['https://explorer.testnet.liteforge.zeeve.net']
+};
+
+function isUserRejectedWalletError(err) {
+    if (!err) return false;
+    const code = Number(err.code ?? err?.data?.originalError?.code ?? err?.cause?.code);
+    if (code === 4001) return true;
+    const msg = String(err.message || err.reason || '').toLowerCase();
+    return msg.includes('user rejected') || msg.includes('user denied') || msg.includes('rejected the request');
+}
+
+async function ensureLiteforgeNetwork(ethProvider) {
+    if (!ethProvider || typeof ethProvider.request !== 'function') return false;
+    const expectedChainDec = Number(ACTIVE_CHAIN_ID || 4441);
+    const expectedChainHex = '0x' + expectedChainDec.toString(16);
+
+    try {
+        const rawChainId = await ethProvider.request({ method: 'eth_chainId' });
+        const currentChainDec = typeof rawChainId === 'string' && rawChainId.startsWith('0x')
+            ? parseInt(rawChainId, 16)
+            : Number(rawChainId);
+        if (currentChainDec === expectedChainDec) return true;
+    } catch (_) {}
+
+    try {
+        await ethProvider.request({
+            method: 'wallet_switchEthereumChain',
+            params: [{ chainId: expectedChainHex }]
+        });
+        return true;
+    } catch (switchError) {
+        if (isUserRejectedWalletError(switchError)) {
+            showToast("Please switch to LitVM LiteForge Testnet (Chain ID 4441) to play staked matches.", "warn", 5000);
+            return false;
+        }
+        // Standard fallback across all EVM wallets (MetaMask, Rabby, OKX, Trust, Coinbase, Phantom, Bitget)
+        try {
+            await ethProvider.request({
+                method: 'wallet_addEthereumChain',
+                params: [{
+                    chainId: expectedChainHex,
+                    ...LITEFORGE_NETWORK_PARAMS
+                }]
+            });
+            try {
+                await ethProvider.request({
+                    method: 'wallet_switchEthereumChain',
+                    params: [{ chainId: expectedChainHex }]
+                });
+            } catch (_) {}
+            return true;
+        } catch (addError) {
+            if (isUserRejectedWalletError(addError)) {
+                showToast("Network addition cancelled. Add LitVM LiteForge (Chain ID 4441) in your wallet to continue.", "warn", 5500);
+            } else {
+                showToast("Could not auto-add LitVM LiteForge. Add RPC https://rpc.testnet.liteforge.zeeve.net (Chain ID 4441) manually.", "warn", 6500);
+            }
+            return false;
+        }
+    }
+}
+
+async function autoReconnectWallet() {
+    const wallets = getAvailableEvmWallets();
+    if (wallets.length === 0) return;
+
+    // Prefer the previously chosen wallet, otherwise check all discovered wallets for an already-authorized account
+    let orderedWallets = wallets.slice();
+    try {
+        const savedId = sessionStorage.getItem(SELECTED_WALLET_RDNS_KEY);
+        if (savedId) {
+            orderedWallets.sort((a, b) => (a.id === savedId ? -1 : b.id === savedId ? 1 : 0));
+        }
+    } catch (_) {}
+
+    for (const w of orderedWallets) {
+        try {
+            const accounts = await w.provider.request({ method: 'eth_accounts' });
+            if (accounts && accounts.length > 0) {
+                activeInjectedProvider = w.provider;
+                try { sessionStorage.setItem(SELECTED_WALLET_RDNS_KEY, w.id); } catch (_) {}
+                bindProviderLifecycleListeners(w.provider);
+
+                const rawChainId = await w.provider.request({ method: 'eth_chainId' }).catch(() => null);
+                const currentChainDec = rawChainId
+                    ? (typeof rawChainId === 'string' && rawChainId.startsWith('0x') ? parseInt(rawChainId, 16) : Number(rawChainId))
+                    : null;
+                if (currentChainDec !== null && currentChainDec !== Number(ACTIVE_CHAIN_ID || 4441)) {
+                    await ensureLiteforgeNetwork(w.provider);
+                }
+
+                userWalletAddress = accounts[0].toLowerCase();
+                const provider = new ethers.providers.Web3Provider(w.provider, 'any');
+                signer = provider.getSigner();
+                web3Provider = provider;
+                chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
+
+                const truncated = userWalletAddress.slice(0, 6) + "..." + userWalletAddress.slice(-4);
+                $('#wallet-address').text(truncated);
+                $('#btn-connect-wallet-landing').text(`❌ DISCONNECT (${truncated})`).addClass('btn-wallet-disconnect');
+                $('#btn-connect-wallet-arena').text('Disconnect').addClass('btn-wallet-disconnect');
+
+                if (window.LitSocial && typeof window.LitSocial.onWalletChanged === 'function') {
+                    window.LitSocial.onWalletChanged(userWalletAddress);
+                }
+
+                await detectContractExtendedTimeControls(chessContractInstance);
+                await refreshVaultStatus();
+                await fetchAndSetUsername();
+                await checkClaimablePayoutBalance();
+                setupGlobalMatchListener();
+                return;
+            }
+        } catch (_) {}
+    }
 }
 
 async function connectWeb3Wallet() {
-    if (typeof window.ethereum === 'undefined') {
-        showToast("MetaMask or Web3 wallet extension not detected.", "error");
+    const wallets = getAvailableEvmWallets();
+    if (wallets.length === 0) {
+        showToast("No Web3 EVM wallet detected. Open in a Web3 wallet browser or install a wallet extension.", "error");
         return;
     }
-    try {
-        const expectedChainId = '0x' + ACTIVE_CHAIN_ID.toString(16);
-        const currentChainId = await window.ethereum.request({ method: 'eth_chainId' });
-        if (currentChainId !== expectedChainId) {
-            try {
-                await window.ethereum.request({
-                    method: 'wallet_switchEthereumChain',
-                    params: [{ chainId: expectedChainId }]
-                });
-            } catch (switchError) {
-                if (switchError.code === 4902) {
-                    await window.ethereum.request({
-                        method: 'wallet_addEthereumChain',
-                        params: [{
-                            chainId: expectedChainId,
-                            chainName: 'Liteforge',
-                            nativeCurrency: { name: 'zkLTC', symbol: 'zkLTC', decimals: 18 },
-                            rpcUrls: ['https://rpc.testnet.liteforge.zeeve.net']
-                        }]
-                    });
-                } else {
-                    showToast("Please switch your wallet network to Liteforge.", "warn");
-                    return;
-                }
-            }
-        }
 
-        const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
-        if (accounts.length === 0) throw new Error("No accounts authorized");
+    let chosen = wallets[0];
+    if (wallets.length > 1) {
+        chosen = await promptWalletPickerModal(wallets);
+        if (!chosen) return;
+    }
+
+    const ethProvider = chosen.provider;
+    try {
+        // 1. Always authorize account access FIRST (standard EIP-1193 order required across mobile & desktop wallets)
+        const accounts = await ethProvider.request({ method: 'eth_requestAccounts' });
+        if (!accounts || accounts.length === 0) throw new Error("No accounts authorized");
+
+        // 2. Prompt to switch to or add LitVM LiteForge Testnet (Chain ID 4441)
+        const onLiteforge = await ensureLiteforgeNetwork(ethProvider);
+        if (!onLiteforge) return;
+
+        activeInjectedProvider = ethProvider;
+        try { sessionStorage.setItem(SELECTED_WALLET_RDNS_KEY, chosen.id); } catch (_) {}
+        bindProviderLifecycleListeners(ethProvider);
+
         userWalletAddress = accounts[0].toLowerCase();
 
-        const provider = new ethers.providers.Web3Provider(window.ethereum);
+        const provider = new ethers.providers.Web3Provider(ethProvider, 'any');
         signer = provider.getSigner();
         web3Provider = provider;
         chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
@@ -2208,7 +2432,7 @@ async function connectWeb3Wallet() {
         $('#btn-connect-wallet-arena').text('Disconnect').addClass('btn-wallet-disconnect');
         $('#btn-find-match').prop('disabled', false);
 
-        showToast(`Connected & 24h session key verified: ${truncated}`, "success");
+        showToast(`Connected via ${chosen.name}: ${truncated}`, "success");
         if (window.LitSocial && typeof window.LitSocial.onWalletChanged === 'function') {
             window.LitSocial.onWalletChanged(userWalletAddress);
         }
@@ -2228,6 +2452,8 @@ function disconnectWeb3Wallet() {
         try { sessionStorage.removeItem(SESSION_DELEGATE_PREFIX + userWalletAddress.toLowerCase()); } catch (_) {}
         clearLocalVaultDelegateWallet(userWalletAddress);
     }
+    try { sessionStorage.removeItem(SELECTED_WALLET_RDNS_KEY); } catch (_) {}
+    activeInjectedProvider = null;
     userWalletAddress = null;
     signer = null;
     web3Provider = null;
@@ -4566,10 +4792,8 @@ $(document).ready(function () {
         soundManager.loadSound(s, [`public/sounds/${s}.mp3`, `sounds/${s}.mp3`]);
     });
 
-    if (window.ethereum && window.ethereum.on) {
-        window.ethereum.on('accountsChanged', () => location.reload());
-        window.ethereum.on('chainChanged', () => location.reload());
-    }
+    const injectedEth = getInjectedEthereumProvider();
+    if (injectedEth) bindProviderLifecycleListeners(injectedEth);
 
     let boardResizeTimer = null;
     $(window).on('resize orientationchange', () => {

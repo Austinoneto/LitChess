@@ -93,7 +93,7 @@ try {
 // 1. BLOCKCHAIN, EIP-712 & ORACLE CONFIGURATION
 // =====================================================================
 const RPC_URL = (process.env.RPC_URL || "https://rpc.testnet.liteforge.zeeve.net").trim();
-const CONTRACT_ADDRESS = ethers.getAddress((process.env.CONTRACT_ADDRESS || "0xb70B81A22cb63456c9f612B8F4d4082225F6afc4").trim());
+const CONTRACT_ADDRESS = ethers.getAddress((process.env.CONTRACT_ADDRESS || "0xd5CD3c90eBF65052711a9d3215C71eb1a5f73CAE").trim());
 const USERNAME_REGISTRY_ADDRESS = ethers.getAddress((process.env.USERNAME_REGISTRY_ADDRESS || "0x7ff44d488B5e75adF4ba35B9fbAca68ce9BE92AE").trim());
 
 const provider = new ethers.JsonRpcProvider(RPC_URL);
