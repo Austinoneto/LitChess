@@ -150,7 +150,7 @@
         /* KPI Strip */
         .kpi-grid {
             display: grid;
-            grid-template-columns: repeat(5, 1fr);
+            grid-template-columns: repeat(6, 1fr);
             gap: 12px;
             margin-bottom: 16px;
         }
@@ -538,6 +538,10 @@
                 <small>🚩 Open Flags</small>
                 <strong id="kpi-flags">0</strong>
             </div>
+            <div class="kpi-card kpi-amber">
+                <small>📢 Abuse Reports</small>
+                <strong id="kpi-abuse">0</strong>
+            </div>
             <div class="kpi-card kpi-red">
                 <small>🚫 Banned Wallets</small>
                 <strong id="kpi-banned">0</strong>
@@ -559,6 +563,9 @@
             </button>
             <button type="button" class="tab-btn" data-tab="flags">
                 🚩 Opponent Flags <span id="tab-cnt-flags" class="pill-count">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="abuse">
+                📢 Abuse Reports <span id="tab-cnt-abuse" class="pill-count">0</span>
             </button>
             <button type="button" class="tab-btn" data-tab="wallets">
                 🛡️ Wallets &amp; Bans <span id="tab-cnt-wallets" class="pill-count">0</span>
@@ -587,6 +594,20 @@
                 <small style="color:var(--muted);">Submitted via the post-game 🚩 Flag Fair-Play button.</small>
             </div>
             <div id="flags-list" class="item-list"></div>
+        </section>
+
+        <!-- PANE 2B: ABUSE REPORTS (FROM PLAYER DOSSIER) -->
+        <section id="pane-abuse" class="panel-box hidden">
+            <div class="section-head">
+                <h2>📢 Open Player Abuse Reports</h2>
+                <small style="color:var(--muted);">Submitted via the 🚩 Report Abuse button inside a player's Profile Dossier.</small>
+            </div>
+            <div id="abuse-list" class="item-list"></div>
+
+            <div id="abuse-resolved-section" class="hidden" style="margin-top:20px;">
+                <h3 style="font-size:13.5px; margin:0 0 10px 0; color:#cbd5e1;">Recently Resolved Abuse Reports</h3>
+                <div id="abuse-resolved-wrap" class="table-wrap"></div>
+            </div>
         </section>
 
         <!-- PANE 3: WALLETS & BANS -->
@@ -973,6 +994,8 @@
 
             const holds = stateData.pendingHolds || [];
             const flags = stateData.openFlags || [];
+            const openAbuse = stateData.openAbuseReports || [];
+            const resolvedAbuse = stateData.resolvedAbuseReports || [];
             const profiles = stateData.flaggedProfiles || [];
             const highAudits = stateData.recentHighRiskAudits || [];
             const allAudits = stateData.recentAudits || [];
@@ -981,6 +1004,7 @@
 
             $('kpi-holds').textContent = holds.length;
             $('kpi-flags').textContent = flags.length;
+            $('kpi-abuse').textContent = openAbuse.length;
             $('kpi-banned').textContent = st.bannedCount ?? profiles.filter(p => p.status === 'banned').length;
             $('kpi-watch').textContent = (st.flaggedCount || 0) + (st.watchCount || 0);
             $('kpi-audits').textContent = st.totalAuditsCount ?? allAudits.length;
@@ -993,12 +1017,17 @@
             flagsPill.textContent = flags.length;
             flagsPill.classList.toggle('hot', flags.length > 0);
 
+            const abusePill = $('tab-cnt-abuse');
+            abusePill.textContent = openAbuse.length;
+            abusePill.classList.toggle('hot', openAbuse.length > 0);
+
             $('tab-cnt-wallets').textContent = profiles.length;
             $('tab-cnt-audits').textContent = highAudits.length;
             $('tab-cnt-history').textContent = resolvedHolds.length;
 
             renderHoldsPane(holds);
             renderFlagsPane(flags);
+            renderAbusePane(openAbuse, resolvedAbuse);
             renderWalletsPane(profiles);
             renderAuditsPane(auditFilterMode === 'high' ? highAudits : allAudits);
             renderHistoryPane(resolvedHolds);
@@ -1187,6 +1216,123 @@
             });
         }
 
+        function renderAbusePane(openReports, resolvedReports) {
+            const box = $('abuse-list');
+            if (!openReports.length) {
+                box.innerHTML = '<div class="empty-state">✅ No open player abuse reports.</div>';
+            } else {
+                box.innerHTML = openReports.map((r, idx) => {
+                    const blitzElo = r.targetRatings && r.targetRatings.blitz ? r.targetRatings.blitz : 2000;
+                    const sevClass = r.targetStatus === 'banned' || r.targetReportCount >= 3 ? 'sev-high' : 'sev-med';
+                    return `
+                        <div class="case-card ${sevClass}">
+                            <div class="case-top">
+                                <div>
+                                    <div class="case-title">📢 Reported Player: ${esc(r.targetName)} <span class="mono" style="color:#94a3b8; font-weight:500;">(${esc(shortAddr(r.target))})</span></div>
+                                    <div class="case-meta">
+                                        <span>Reported by <strong>${esc(r.reporterName)}</strong> <span class="mono">(${esc(shortAddr(r.reporter))})</span></span>
+                                        <span>• Blitz: <strong>${blitzElo}</strong></span>
+                                        <span>• Risk: <strong>${r.targetRollingRisk ?? 0}/100</strong></span>
+                                        <span>• Total Reports vs Player: <strong>${r.targetReportCount || 1}</strong></span>
+                                        <span>• ${esc(fmtTime(r.createdAt))}</span>
+                                    </div>
+                                </div>
+                                <div>${statusBadgeHtml(r.targetStatus)}</div>
+                            </div>
+                            <div style="background:#121622; border:1px solid #242d44; border-radius:8px; padding:10px 12px; font-size:12.5px; color:#fde68a; line-height:1.45;">
+                                <strong style="color:#94a3b8; font-size:11px; text-transform:uppercase; display:block; margin-bottom:3px;">Report Reason</strong>
+                                "${esc(r.reason)}"
+                            </div>
+                            <div class="action-bar">
+                                <input type="text" class="note-inline" id="abuse-note-${idx}" placeholder="Optional admin moderation note...">
+                                <button type="button" class="btn-ghost btn-sm" data-abuse-inspect="${esc(r.target)}">👤 Inspect Wallet</button>
+                                <button type="button" class="btn-green btn-sm" data-abuse-act="dismiss_abuse_report" data-abuse-idx="${idx}">✅ Dismiss</button>
+                                <button type="button" class="btn-amber btn-sm" data-abuse-act="flag_abuse_wallet" data-abuse-idx="${idx}">⚠️ Flag Wallet</button>
+                                <button type="button" class="btn-red btn-sm" data-abuse-act="ban_abuse_wallet" data-abuse-idx="${idx}">🚫 Ban Wallet</button>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+
+                box.querySelectorAll('[data-abuse-inspect]').forEach((btn) => {
+                    btn.onclick = () => {
+                        const targetW = btn.dataset.abuseInspect;
+                        if (!targetW) return;
+                        switchAdminTab('wallets');
+                        $('wallet-lookup-input').value = targetW;
+                        runWalletLookup();
+                    };
+                });
+
+                box.querySelectorAll('[data-abuse-act]').forEach((btn) => {
+                    btn.onclick = async () => {
+                        const idx = Number(btn.dataset.abuseIdx);
+                        const r = (stateData.openAbuseReports || [])[idx];
+                        if (!r) return;
+                        const act = btn.dataset.abuseAct;
+                        const note = ($(`abuse-note-${idx}`)?.value || '').trim();
+
+                        if (act === 'ban_abuse_wallet') {
+                            if (!window.confirm(`Ban ${r.targetName} (${shortAddr(r.target)}) and close this abuse report?`)) return;
+                        }
+
+                        btn.disabled = true;
+                        try {
+                            if (act === 'dismiss_abuse_report') {
+                                await apiResolve({ action: 'dismiss_abuse_report', reportId: r.id, note });
+                                showToast('Abuse report dismissed.', 'ok');
+                            } else if (act === 'flag_abuse_wallet') {
+                                await apiResolve({ action: 'action_abuse_report', reportId: r.id, wallet: r.target, status: 'flagged', note });
+                                showToast(`Flagged ${r.targetName} (${shortAddr(r.target)}) and closed report.`, 'ok');
+                            } else {
+                                await apiResolve({ action: 'action_abuse_report', reportId: r.id, wallet: r.target, status: 'banned', note });
+                                showToast(`Banned ${r.targetName} (${shortAddr(r.target)}) and closed report.`, 'ok');
+                            }
+                            await refreshDashboard(true);
+                        } catch (err) {
+                            showToast('Moderation action failed: ' + err.message, 'err');
+                            btn.disabled = false;
+                        }
+                    };
+                });
+            }
+
+            const resSec = $('abuse-resolved-section');
+            const resWrap = $('abuse-resolved-wrap');
+            if (!resolvedReports || !resolvedReports.length) {
+                resSec.classList.add('hidden');
+                resWrap.innerHTML = '';
+            } else {
+                resSec.classList.remove('hidden');
+                resWrap.innerHTML = `
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Reported Player</th>
+                                <th>Reporter</th>
+                                <th>Reason</th>
+                                <th>Outcome</th>
+                                <th>Admin Note</th>
+                                <th>Resolved At</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${resolvedReports.map((r) => `
+                                <tr>
+                                    <td><strong>${esc(r.targetName)}</strong><br><span class="mono" style="font-size:10.5px; color:var(--muted);">${esc(shortAddr(r.target))}</span></td>
+                                    <td>${esc(r.reporterName)}</td>
+                                    <td style="max-width:220px;">${esc(r.reason)}</td>
+                                    <td>${r.status === 'actioned' ? '<span class="badge badge-red">ACTIONED</span>' : '<span class="badge badge-muted">DISMISSED</span>'}</td>
+                                    <td style="font-size:11px; color:var(--muted);">${esc(r.adminNote || '—')}</td>
+                                    <td style="font-size:11px; color:var(--muted);">${esc(fmtTime(r.resolvedAt || r.createdAt))}</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                `;
+            }
+        }
+
         function renderWalletsPane(profiles) {
             const wrap = $('wallets-table-wrap');
             if (!profiles.length) {
@@ -1268,6 +1414,7 @@
                 }
                 const p = data.lookup.profile;
                 const audits = data.lookup.audits || [];
+                const abuseList = data.lookup.abuseReports || [];
                 resBox.innerHTML = `
                     <div class="case-top">
                         <div>
@@ -1299,6 +1446,19 @@
                                     🔍 ${esc(a.whiteName)} vs ${esc(a.blackName)} (${a.verdict})
                                 </button>
                             `).join('')}
+                        </div>
+                    ` : ''}
+                    ${abuseList.length ? `
+                        <div style="margin-top:10px; font-size:11.5px; color:var(--muted);">
+                            Abuse Reports Involving This Wallet (${abuseList.length}):
+                            <div style="display:flex; flex-direction:column; gap:4px; margin-top:5px;">
+                                ${abuseList.slice(0, 5).map(r => `
+                                    <div style="background:#121622; border:1px solid #242d44; border-radius:6px; padding:6px 8px; font-size:11px; color:#e2e8f0;">
+                                        <strong>${esc(r.reporterName)}</strong> → <strong>${esc(r.targetName)}</strong>: "${esc(r.reason)}"
+                                        <span style="color:var(--muted);">• ${esc(String(r.status || 'open').toUpperCase())} • ${esc(fmtTime(r.createdAt))}</span>
+                                    </div>
+                                `).join('')}
+                            </div>
                         </div>
                     ` : ''}
                 `;
@@ -1701,14 +1861,16 @@
 
         $('btn-refresh').onclick = () => refreshDashboard(false);
 
+        function switchAdminTab(tabName) {
+            activeTab = tabName;
+            document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
+            ['holds', 'flags', 'abuse', 'wallets', 'audits', 'history'].forEach(t => {
+                $('pane-' + t).classList.toggle('hidden', t !== activeTab);
+            });
+        }
+
         document.querySelectorAll('.tab-btn').forEach((btn) => {
-            btn.onclick = () => {
-                activeTab = btn.dataset.tab;
-                document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
-                ['holds', 'flags', 'wallets', 'audits', 'history'].forEach(t => {
-                    $('pane-' + t).classList.toggle('hidden', t !== activeTab);
-                });
-            };
+            btn.onclick = () => switchAdminTab(btn.dataset.tab);
         });
 
         $('btn-wallet-lookup').onclick = runWalletLookup;

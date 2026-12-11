@@ -1198,6 +1198,36 @@ function createSocialServer(deps) {
         };
     }
 
+    function enrichAbuseReportForAdmin(r) {
+        if (!r) return null;
+        const targetProfile = r.target ? getFairPlayProfile(r.target) : null;
+        const targetReportCount = r.target
+            ? db.reports.filter(x => x && x.target === r.target).length
+            : 0;
+        return {
+            ...r,
+            status: r.status || 'open',
+            reporterName: r.reporter ? getDisplayName(r.reporter) : 'Anonymous',
+            targetName: r.target ? getDisplayName(r.target) : 'Unknown',
+            targetStatus: targetProfile ? targetProfile.status : 'clean',
+            targetRollingRisk: targetProfile ? (targetProfile.rollingRiskScore || 0) : 0,
+            targetRatings: r.target ? getRatingsObject(r.target) : null,
+            targetReportCount
+        };
+    }
+
+    function resolveAbuseReport(reportId, resolutionStatus, adminNote = '') {
+        const cleanId = String(reportId || '').trim();
+        if (!cleanId) return null;
+        const rec = db.reports.find(r => r && String(r.id) === cleanId);
+        if (!rec) return null;
+        rec.status = resolutionStatus === 'dismissed' ? 'dismissed' : 'actioned';
+        rec.resolvedAt = Date.now();
+        if (adminNote) rec.adminNote = String(adminNote).slice(0, 240);
+        saveDb();
+        return enrichAbuseReportForAdmin(rec);
+    }
+
     function lookupFairPlayWallet(rawQuery) {
         const q = String(rawQuery || '').trim().toLowerCase();
         if (!q) return null;
@@ -1261,10 +1291,17 @@ function createSocialServer(deps) {
             .filter(f => f && (f.suspect === targetWallet || f.reporter === targetWallet))
             .slice(0, 15);
 
+        const abuseReports = db.reports
+            .filter(r => r && (r.target === targetWallet || r.reporter === targetWallet))
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+            .slice(0, 15)
+            .map(enrichAbuseReportForAdmin);
+
         return {
             profile: profileObj,
             audits,
-            flags
+            flags,
+            abuseReports
         };
     }
 
@@ -1313,10 +1350,24 @@ function createSocialServer(deps) {
             .filter(h => h && h.status === 'resolved')
             .slice(0, 30);
 
+        const openAbuseReports = db.reports
+            .filter(r => r && (!r.status || r.status === 'open'))
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+            .slice(0, 80)
+            .map(enrichAbuseReportForAdmin);
+
+        const resolvedAbuseReports = db.reports
+            .filter(r => r && r.status && r.status !== 'open')
+            .sort((a, b) => (b.resolvedAt || b.createdAt || 0) - (a.resolvedAt || a.createdAt || 0))
+            .slice(0, 30)
+            .map(enrichAbuseReportForAdmin);
+
         const pendingCount = db.fairPlayHolds.filter(h => h && h.status === 'pending').length;
 
         return {
             openFlags,
+            openAbuseReports,
+            resolvedAbuseReports,
             flaggedProfiles,
             recentHighRiskAudits,
             recentAudits,
@@ -1324,6 +1375,7 @@ function createSocialServer(deps) {
             stats: {
                 pendingHoldsCount: pendingCount,
                 openFlagsCount: openFlags.length,
+                openAbuseReportsCount: openAbuseReports.length,
                 bannedCount: allProfiles.filter(p => p.status === 'banned').length,
                 flaggedCount: allProfiles.filter(p => p.status === 'flagged').length,
                 watchCount: allProfiles.filter(p => p.status === 'watch').length,
@@ -1910,15 +1962,33 @@ function createSocialServer(deps) {
         if (type === 'USER_REPORT') {
             const target = normalizeWallet(message.targetWallet);
             const reason = String(message.reason || '').trim().slice(0, 240);
-            if (!target || !reason) return true;
+            if (!target || target === me || !reason) return true;
+            const now = Date.now();
+            const recentDup = db.reports.find(r =>
+                r &&
+                r.reporter === me &&
+                r.target === target &&
+                (!r.status || r.status === 'open') &&
+                (now - (r.createdAt || 0) < 5 * 60 * 1000)
+            );
+            if (recentDup) {
+                sendSafe(ws, { type: 'SOCIAL_INFO', message: 'Your report for this player is already in the LitChess moderation queue.' });
+                return true;
+            }
             db.reports.push({
                 id: crypto.randomBytes(8).toString('hex'),
                 reporter: me,
                 target,
                 reason,
-                createdAt: Date.now()
+                status: 'open',
+                createdAt: now
             });
             if (db.reports.length > 500) db.reports.shift();
+            const tp = ensureFairPlayProfile(target);
+            if (tp) {
+                tp.manualReportsAgainst = (tp.manualReportsAgainst || 0) + 1;
+                tp.lastUpdated = now;
+            }
             saveDb();
             sendSafe(ws, { type: 'SOCIAL_INFO', message: 'Report submitted to LitChess moderation.' });
             return true;
@@ -2440,7 +2510,8 @@ function createSocialServer(deps) {
         getPendingFairPlayHolds,
         getFairPlayHold,
         markFairPlayHoldResolved,
-        lookupFairPlayWallet
+        lookupFairPlayWallet,
+        resolveAbuseReport
     };
 }
 

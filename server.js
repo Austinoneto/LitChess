@@ -1378,6 +1378,46 @@ const httpServer = http.createServer(async (req, res) => {
                     return;
                 }
 
+                if (action === 'dismiss_abuse_report' || action === 'action_abuse_report') {
+                    const reportId = String(body.reportId || '').trim();
+                    if (!reportId) {
+                        res.writeHead(400, jsonHeaders);
+                        res.end(JSON.stringify({ error: 'reportId is required.' }));
+                        return;
+                    }
+                    const resolutionState = action === 'dismiss_abuse_report' ? 'dismissed' : 'actioned';
+                    const resolvedReport = typeof social.resolveAbuseReport === 'function'
+                        ? social.resolveAbuseReport(reportId, resolutionState, note)
+                        : null;
+                    if (!resolvedReport) {
+                        res.writeHead(404, jsonHeaders);
+                        res.end(JSON.stringify({ error: 'Abuse report not found.' }));
+                        return;
+                    }
+                    let updatedProfile = null;
+                    if (action === 'action_abuse_report') {
+                        const targetWallet = resolvedReport.target || body.wallet;
+                        const nextStatus = ['watch', 'flagged', 'banned'].includes(body.status) ? body.status : 'banned';
+                        if (targetWallet) {
+                            updatedProfile = social.setWalletFairPlayStatus(
+                                targetWallet,
+                                nextStatus,
+                                note || `Actioned abuse report: ${String(resolvedReport.reason || '').slice(0, 140)}`
+                            );
+                        }
+                    }
+                    if (typeof social.flush === 'function') await social.flush();
+                    res.writeHead(200, jsonHeaders);
+                    res.end(JSON.stringify({
+                        ok: true,
+                        action,
+                        reportId,
+                        report: resolvedReport,
+                        profile: updatedProfile
+                    }));
+                    return;
+                }
+
                 const matchId = String(body.matchId || '').trim();
                 let hold = pendingFairPlayHolds.get(matchId) ||
                     [...pendingFairPlayHolds.values()].find(h => h.matchId.toLowerCase() === matchId.toLowerCase());
