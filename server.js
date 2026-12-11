@@ -25,6 +25,7 @@ const ethers = require('ethers');
 const { Chess } = require('chess.js');
 const fs = require('fs');
 const path = require('path');
+const { Worker } = require('worker_threads');
 const { createSocialServer } = require('./social-server');
 
 const localJsonStorageFallback = {
@@ -134,7 +135,8 @@ const CONTRACT_ABI = [
     "function gladiatorCutBps() external view returns (uint256)",
     "function spectatorFeeBps() external view returns (uint256)",
     "function bounties(bytes32) external view returns (bytes32 bountyId, address creator, bytes32 fenHash, uint256 rewardAmount, uint16 minElo, uint8 timeControl, uint64 deadline, bool active, bool claimed, address winner)",
-    "function claimPositionBounty(bytes32 _bountyId, address _winner) external"
+    "function claimPositionBounty(bytes32 _bountyId, address _winner) external",
+    "function owner() external view returns (address)"
 ];
 const CONTRACT_V2_MATCH_ABI = [
     "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerWhite, uint256 wagerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl, bool fundedFromVault, uint8 cubeMultiplier)"
@@ -307,6 +309,7 @@ async function detectChainAndContractVersion() {
         isV2Contract = false;
         console.log('📜 Detected LitChessEscrow V1 contract. Deploy LitChessEscrowV2.sol to unlock Vault & Doubling Cube.');
     }
+    await resolveAdminOwnerWallet();
 }
 
 // =====================================================================
@@ -756,6 +759,9 @@ function resolveSafeStaticFile(rawUrl) {
     const relPath = normalized === '/' ? 'index.html' : normalized.replace(/^\/+/, '');
     if (!relPath || relPath.startsWith('..')) return null;
 
+    // Never allow direct static browsing of admin.html (must go through ADMIN_PATH route)
+    if (path.posix.basename(relPath).toLowerCase() === 'admin.html') return null;
+
     if (ALLOWED_ROOT_FILES.has(relPath)) {
         return path.resolve(__dirname, relPath);
     }
@@ -782,17 +788,711 @@ function resolveSafeStaticFile(rawUrl) {
     return null;
 }
 
-const httpServer = http.createServer((req, res) => {
+const FAIRPLAY_ADMIN_KEY = (process.env.FAIRPLAY_ADMIN_KEY || '').trim();
+const ENV_ADMIN_OWNER_WALLET = (process.env.ADMIN_OWNER_WALLET || '').trim();
+let resolvedAdminOwnerWallet = ethers.isAddress(ENV_ADMIN_OWNER_WALLET) ? ENV_ADMIN_OWNER_WALLET.toLowerCase() : null;
+
+function normalizeAdminPath(raw) {
+    if (!raw || typeof raw !== 'string') return '/admin';
+    let s = raw.trim().replace(/^["']|["']$/g, '').replace(/\/+$/, '');
+    if (!s) return '/admin';
+    if (!s.startsWith('/')) s = '/' + s;
+    if (s.length < 4 || s.length > 64 || !/^\/[a-zA-Z0-9/_-]+$/.test(s)) return '/admin';
+    const low = s.toLowerCase();
+    if (low === '/' || low === '/health' || low.startsWith('/api') || low.startsWith('/public') || low.startsWith('/sounds')) {
+        return '/admin';
+    }
+    return s;
+}
+
+const ADMIN_ROUTE_PATH = normalizeAdminPath(process.env.ADMIN_PATH || '');
+const ADMIN_CUSTOM_PATH_ACTIVE = ADMIN_ROUTE_PATH !== '/admin';
+const ADMIN_SESSION_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const ADMIN_NONCE_TTL_MS = 5 * 60 * 1000;        // 5 minutes
+const ADMIN_MAX_FAILURES = 5;
+const ADMIN_FAIL_WINDOW_MS = 15 * 60 * 1000;     // 15 minutes
+const ADMIN_LOCKOUT_MS = 15 * 60 * 1000;         // 15 minute IP lockout after 5 bad attempts
+const ADMIN_RATE_WINDOW_MS = 60 * 1000;          // 1 minute
+const ADMIN_RATE_MAX_REQ = 45;
+
+const adminIpLimiter = new Map();      // ip -> { reqCount, reqWindowStart, failures, firstFailAt, lockedUntil }
+const adminPendingNonces = new Map();  // nonce -> { nonce, address, ip, message, expiresAt }
+const adminSessions = new Map();       // token -> { wallet, ip, uaHash, authMethod, createdAt, expiresAt }
+const pendingFairPlayHolds = new Map(); // matchId -> persisted hold record (+ optional live room ref)
+
+async function resolveAdminOwnerWallet() {
+    if (resolvedAdminOwnerWallet) {
+        console.log(`[SECURITY] Admin Owner Wallet (from env): ${resolvedAdminOwnerWallet.slice(0, 6)}...${resolvedAdminOwnerWallet.slice(-4)}`);
+        return resolvedAdminOwnerWallet;
+    }
+    try {
+        const onChainOwner = await withTimeout(escrowContract.owner(), 8000, 'escrow.owner()');
+        if (onChainOwner && ethers.isAddress(onChainOwner) && onChainOwner !== ethers.ZeroAddress) {
+            resolvedAdminOwnerWallet = onChainOwner.toLowerCase();
+            console.log(`[SECURITY] Admin Owner Wallet (auto-loaded from contract owner()): ${resolvedAdminOwnerWallet.slice(0, 6)}...${resolvedAdminOwnerWallet.slice(-4)}`);
+        }
+    } catch (err) {
+        console.warn('[SECURITY] Could not auto-read contract owner():', err.message);
+    }
+    return resolvedAdminOwnerWallet;
+}
+
+function getEffectiveAdminAuthMode() {
+    const hasKey = Boolean(FAIRPLAY_ADMIN_KEY && FAIRPLAY_ADMIN_KEY.length >= 16);
+    const hasWallet = Boolean(resolvedAdminOwnerWallet);
+    const rawMode = String(process.env.ADMIN_AUTH_MODE || '').trim().toLowerCase();
+    const force2fa = ['1', 'true', 'yes'].includes(String(process.env.ADMIN_REQUIRE_2FA || '').trim().toLowerCase());
+
+    if (force2fa || rawMode === '2fa') {
+        if (hasWallet && hasKey) return '2fa';
+        return 'disabled';
+    }
+    if (rawMode === 'wallet') return hasWallet ? 'wallet' : 'disabled';
+    if (rawMode === 'key') return hasKey ? 'key' : 'disabled';
+    if (rawMode === 'either') {
+        if (hasWallet && hasKey) return 'either';
+        if (hasWallet) return 'wallet';
+        if (hasKey) return 'key';
+        return 'disabled';
+    }
+    if (hasWallet && hasKey) return 'either';
+    if (hasWallet) return 'wallet';
+    if (hasKey) return 'key';
+    return 'disabled';
+}
+
+function getHttpClientIp(req) {
+    const forwarded = process.env.TRUST_PROXY
+        ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+        : '';
+    return forwarded || req.socket.remoteAddress || 'unknown';
+}
+
+function hashUserAgent(req) {
+    return crypto.createHash('sha256').update(String(req.headers['user-agent'] || '')).digest('hex').slice(0, 24);
+}
+
+function checkAdminIpRateAndLockout(ip) {
+    const now = Date.now();
+    let rec = adminIpLimiter.get(ip);
+    if (!rec) {
+        rec = { reqCount: 0, reqWindowStart: now, failures: 0, firstFailAt: 0, lockedUntil: 0 };
+        adminIpLimiter.set(ip, rec);
+    }
+
+    if (rec.lockedUntil && now < rec.lockedUntil) {
+        return {
+            allowed: false,
+            status: 429,
+            retryAfterSec: Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000)),
+            reason: 'Too many failed admin authentication attempts. IP temporarily locked.'
+        };
+    }
+    if (rec.lockedUntil && now >= rec.lockedUntil) {
+        rec.lockedUntil = 0;
+        rec.failures = 0;
+        rec.firstFailAt = 0;
+    }
+
+    if (now - rec.reqWindowStart > ADMIN_RATE_WINDOW_MS) {
+        rec.reqWindowStart = now;
+        rec.reqCount = 0;
+    }
+    rec.reqCount++;
+    if (rec.reqCount > ADMIN_RATE_MAX_REQ) {
+        const retryAfterSec = Math.max(1, Math.ceil((rec.reqWindowStart + ADMIN_RATE_WINDOW_MS - now) / 1000));
+        return {
+            allowed: false,
+            status: 429,
+            retryAfterSec,
+            reason: 'Admin API rate limit exceeded. Slow down.'
+        };
+    }
+
+    return { allowed: true };
+}
+
+function recordAdminAuthFailure(ip, context = 'auth') {
+    const now = Date.now();
+    let rec = adminIpLimiter.get(ip);
+    if (!rec) {
+        rec = { reqCount: 1, reqWindowStart: now, failures: 0, firstFailAt: now, lockedUntil: 0 };
+        adminIpLimiter.set(ip, rec);
+    }
+    if (!rec.firstFailAt || now - rec.firstFailAt > ADMIN_FAIL_WINDOW_MS) {
+        rec.firstFailAt = now;
+        rec.failures = 1;
+    } else {
+        rec.failures++;
+    }
+
+    if (rec.failures >= ADMIN_MAX_FAILURES) {
+        rec.lockedUntil = now + ADMIN_LOCKOUT_MS;
+        console.warn(`[SECURITY] Admin auth IP LOCKOUT triggered for ${ip} (${rec.failures} failed attempts in ${context}). Locked for 15m.`);
+        return { locked: true, retryAfterSec: Math.ceil(ADMIN_LOCKOUT_MS / 1000) };
+    }
+    console.warn(`[SECURITY] Failed admin ${context} attempt ${rec.failures}/${ADMIN_MAX_FAILURES} from ${ip}`);
+    return { locked: false, attemptsRemaining: ADMIN_MAX_FAILURES - rec.failures };
+}
+
+function clearAdminAuthFailures(ip) {
+    const rec = adminIpLimiter.get(ip);
+    if (rec) {
+        rec.failures = 0;
+        rec.firstFailAt = 0;
+        rec.lockedUntil = 0;
+    }
+}
+
+function isConstantTimeKeyMatch(providedRaw) {
+    if (!FAIRPLAY_ADMIN_KEY || FAIRPLAY_ADMIN_KEY.length < 16) return false;
+    const provided = String(providedRaw || '').trim();
+    if (!provided) return false;
+    const a = Buffer.from(provided, 'utf8');
+    const b = Buffer.from(FAIRPLAY_ADMIN_KEY, 'utf8');
+    if (a.length !== b.length) return false;
+    try { return crypto.timingSafeEqual(a, b); } catch (_) { return false; }
+}
+
+function verifyAdminBearerSession(req, ip) {
+    const authHeader = String(req.headers['authorization'] || '').trim();
+    if (!authHeader.startsWith('Bearer ')) return null;
+    const token = authHeader.slice(7).trim();
+    if (!token || token.length < 32) return null;
+    const sess = adminSessions.get(token);
+    if (!sess) return null;
+    if (Date.now() > sess.expiresAt) {
+        adminSessions.delete(token);
+        return null;
+    }
+    if (sess.ip !== ip || sess.uaHash !== hashUserAgent(req)) {
+        return null;
+    }
+    return { token, session: sess };
+}
+
+function buildAdminSiweMessage({ host, address, nonce, issuedAt, expiresAt }) {
+    return [
+        `${host} wants you to sign in with your LitChess Deployer Wallet:`,
+        ethers.getAddress(address),
+        '',
+        'Authenticate to LitChess Fair-Play Admin Console (no gas fee, no on-chain tx).',
+        '',
+        `Chain ID: ${activeChainId}`,
+        `Nonce: ${nonce}`,
+        `Issued At: ${issuedAt}`,
+        `Expiration Time: ${expiresAt}`
+    ].join('\n');
+}
+
+function hydrateRoomFromPersistedHold(hold) {
+    if (!hold || !hold.matchId) return null;
+    const liveRoom = rooms.get(hold.matchId);
+    if (liveRoom) return liveRoom;
+
+    const tcCfg = getTimeControlConfig(hold.timeControlName || 'blitz');
+    const hydrated = createRoomInstance(hold.matchId, {
+        isPaidMode: true,
+        isFreeMode: false,
+        fundedFromVault: Boolean(hold.fundedFromVault),
+        onChainVerified: true,
+        whiteWallet: hold.whiteWallet || null,
+        blackWallet: hold.blackWallet || null,
+        whiteUsername: hold.whiteUsername || 'White',
+        blackUsername: hold.blackUsername || 'Black',
+        wagerEth: Number(hold.wagerEth || 0),
+        wagerWhiteWei: hold.wagerWhiteWei ? BigInt(hold.wagerWhiteWei) : 0n,
+        wagerBlackWei: hold.wagerBlackWei ? BigInt(hold.wagerBlackWei) : 0n,
+        cubeMultiplier: Number(hold.cubeMultiplier || 1),
+        timeControlName: tcCfg.name,
+        initialFen: hold.initialFen || null,
+        gameEnded: true,
+        txPending: true
+    });
+    if (hold.pgn) {
+        try {
+            if (typeof hydrated.chess.loadPgn === 'function') hydrated.chess.loadPgn(hold.pgn);
+            else if (typeof hydrated.chess.load_pgn === 'function') hydrated.chess.load_pgn(hold.pgn);
+        } catch (_) {}
+    }
+    return hydrated;
+}
+
+function rehydrateFairPlayHoldsOnBoot() {
+    if (typeof social.getPendingFairPlayHolds !== 'function') return;
+    const savedHolds = social.getPendingFairPlayHolds();
+    let count = 0;
+    for (const h of savedHolds) {
+        if (h && h.matchId && h.status === 'pending') {
+            pendingFairPlayHolds.set(h.matchId, { ...h, room: null });
+            count++;
+        }
+    }
+    if (count > 0) {
+        console.log(`[FAIRPLAY] Rehydrated ${count} pending Fair-Play payout hold(s) from persistent storage.`);
+    }
+}
+
+function authenticateAdminApiRequest(req, ip) {
+    const authMode = getEffectiveAdminAuthMode();
+    if (authMode === 'disabled') return { ok: false, status: 503, error: 'Admin authentication is not configured.' };
+
+    // 1. Check short-lived Bearer session token (from Owner-Wallet or 2FA login)
+    const bearer = verifyAdminBearerSession(req, ip);
+    if (bearer) {
+        if (authMode === '2fa' && bearer.session.authMethod !== '2fa') {
+            return { ok: false, status: 401, error: '2FA session required.' };
+        }
+        if (authMode === 'wallet' && bearer.session.authMethod !== 'wallet' && bearer.session.authMethod !== '2fa') {
+            return { ok: false, status: 401, error: 'Owner-wallet session required.' };
+        }
+        return { ok: true, authMethod: bearer.session.authMethod, wallet: bearer.session.wallet };
+    }
+
+    // 2. Check x-admin-key header ONLY if mode allows key-only auth ('either' or 'key')
+    if (authMode === 'either' || authMode === 'key') {
+        if (isConstantTimeKeyMatch(req.headers['x-admin-key'])) {
+            return { ok: true, authMethod: 'key', wallet: resolvedAdminOwnerWallet || null };
+        }
+    }
+
+    return { ok: false, status: 401, error: 'Unauthorized' };
+}
+
+function readJsonBodyLimited(req, maxBytes = 16384) {
+    return new Promise((resolve, reject) => {
+        let size = 0;
+        const chunks = [];
+        req.on('data', (chunk) => {
+            size += chunk.length;
+            if (size > maxBytes) {
+                reject(new Error('Body too large'));
+                try { req.destroy(); } catch (_) {}
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            try {
+                const text = Buffer.concat(chunks).toString('utf8').trim();
+                resolve(text ? JSON.parse(text) : {});
+            } catch (e) {
+                reject(new Error('Invalid JSON'));
+            }
+        });
+        req.on('error', reject);
+    });
+}
+
+const httpServer = http.createServer(async (req, res) => {
+    const cleanUrl = (req.url || '/').split('?')[0];
+
+    const adminNoIndexHeaders = {
+        ...SECURITY_HEADERS,
+        'X-Robots-Tag': 'noindex, nofollow, noarchive',
+        'Cache-Control': 'no-store'
+    };
+
+    // ==================== ADMIN AUTH ENDPOINTS (EIP-4361-STYLE WALLET + 2FA + LOCKOUT) ====================
+    if (
+        cleanUrl === '/api/admin/auth/mode' ||
+        cleanUrl === '/api/admin/auth/nonce' ||
+        cleanUrl === '/api/admin/auth/verify' ||
+        cleanUrl === '/api/admin/auth/logout'
+    ) {
+        const jsonHeaders = { ...adminNoIndexHeaders, 'Content-Type': 'application/json; charset=utf-8' };
+        const ip = getHttpClientIp(req);
+        const limitCheck = checkAdminIpRateAndLockout(ip);
+        if (!limitCheck.allowed) {
+            res.writeHead(limitCheck.status, { ...jsonHeaders, 'Retry-After': String(limitCheck.retryAfterSec) });
+            res.end(JSON.stringify({ error: limitCheck.reason, retryAfterSec: limitCheck.retryAfterSec }));
+            return;
+        }
+
+        const authMode = getEffectiveAdminAuthMode();
+
+        if (cleanUrl === '/api/admin/auth/mode' && req.method === 'GET') {
+            res.writeHead(200, jsonHeaders);
+            res.end(JSON.stringify({
+                authMode,
+                walletEnabled: authMode === 'wallet' || authMode === '2fa' || authMode === 'either',
+                keyEnabled: authMode === 'key' || authMode === 'either',
+                require2fa: authMode === '2fa',
+                customPathActive: ADMIN_CUSTOM_PATH_ACTIVE,
+                chainId: activeChainId
+            }));
+            return;
+        }
+
+        if (cleanUrl === '/api/admin/auth/logout' && req.method === 'POST') {
+            const authHeader = String(req.headers['authorization'] || '').trim();
+            if (authHeader.startsWith('Bearer ')) {
+                adminSessions.delete(authHeader.slice(7).trim());
+            }
+            res.writeHead(200, jsonHeaders);
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
+
+        if (authMode === 'disabled') {
+            res.writeHead(503, jsonHeaders);
+            res.end(JSON.stringify({ error: 'Admin authentication is not configured on this server.' }));
+            return;
+        }
+
+        if (cleanUrl === '/api/admin/auth/nonce' && req.method === 'POST') {
+            if (authMode === 'key') {
+                res.writeHead(400, jsonHeaders);
+                res.end(JSON.stringify({ error: 'Wallet login is disabled in key-only mode.' }));
+                return;
+            }
+            try {
+                const body = await readJsonBodyLimited(req, 4096);
+                const rawAddr = String(body.address || '').trim();
+                if (!ethers.isAddress(rawAddr)) {
+                    res.writeHead(400, jsonHeaders);
+                    res.end(JSON.stringify({ error: 'Valid EVM wallet address required.' }));
+                    return;
+                }
+                const cleanAddr = rawAddr.toLowerCase();
+                const nonce = crypto.randomBytes(16).toString('hex');
+                const nowMs = Date.now();
+                const expMs = nowMs + ADMIN_NONCE_TTL_MS;
+                const host = String(req.headers['host'] || 'litchess').replace(/[^a-zA-Z0-9.:_-]/g, '').slice(0, 120);
+                const message = buildAdminSiweMessage({
+                    host,
+                    address: cleanAddr,
+                    nonce,
+                    issuedAt: new Date(nowMs).toISOString(),
+                    expiresAt: new Date(expMs).toISOString()
+                });
+
+                // Bound pending nonces map size
+                if (adminPendingNonces.size > 500) {
+                    for (const [k, v] of adminPendingNonces.entries()) {
+                        if (nowMs > v.expiresAt) adminPendingNonces.delete(k);
+                    }
+                }
+                adminPendingNonces.set(nonce, { nonce, address: cleanAddr, ip, message, expiresAt: expMs });
+                res.writeHead(200, jsonHeaders);
+                res.end(JSON.stringify({ nonce, message, expiresAt: expMs }));
+                return;
+            } catch (err) {
+                res.writeHead(400, jsonHeaders);
+                res.end(JSON.stringify({ error: err.message || 'Bad request' }));
+                return;
+            }
+        }
+
+        if (cleanUrl === '/api/admin/auth/verify' && req.method === 'POST') {
+            if (authMode === 'key') {
+                res.writeHead(400, jsonHeaders);
+                res.end(JSON.stringify({ error: 'Wallet login is disabled in key-only mode.' }));
+                return;
+            }
+            try {
+                const body = await readJsonBodyLimited(req, 8192);
+                const nonce = String(body.nonce || '').trim();
+                const signature = String(body.signature || '').trim();
+                const rawAddr = String(body.address || '').trim();
+                const pending = adminPendingNonces.get(nonce);
+                // Always consume nonce immediately (strict one-time replay protection)
+                if (pending) adminPendingNonces.delete(nonce);
+
+                if (
+                    !pending ||
+                    Date.now() > pending.expiresAt ||
+                    pending.ip !== ip ||
+                    !ethers.isAddress(rawAddr) ||
+                    pending.address !== rawAddr.toLowerCase() ||
+                    !signature
+                ) {
+                    const failRes = recordAdminAuthFailure(ip, 'wallet-nonce');
+                    const status = failRes.locked ? 429 : 401;
+                    const hdrs = failRes.locked ? { ...jsonHeaders, 'Retry-After': String(failRes.retryAfterSec) } : jsonHeaders;
+                    res.writeHead(status, hdrs);
+                    res.end(JSON.stringify({ error: failRes.locked ? 'Too many failed attempts. IP temporarily locked.' : 'Invalid or expired authentication challenge.', retryAfterSec: failRes.retryAfterSec || undefined }));
+                    return;
+                }
+
+                let recovered = null;
+                try {
+                    recovered = ethers.verifyMessage(pending.message, signature).toLowerCase();
+                } catch (_) {
+                    recovered = null;
+                }
+
+                const ownerMatches = Boolean(resolvedAdminOwnerWallet && recovered && recovered === resolvedAdminOwnerWallet && recovered === pending.address);
+                const keyMatches = authMode === '2fa' ? isConstantTimeKeyMatch(body.adminKey) : true;
+
+                if (!ownerMatches || !keyMatches) {
+                    const failRes = recordAdminAuthFailure(ip, authMode === '2fa' ? 'wallet-2fa' : 'wallet-verify');
+                    const status = failRes.locked ? 429 : 401;
+                    const hdrs = failRes.locked ? { ...jsonHeaders, 'Retry-After': String(failRes.retryAfterSec) } : jsonHeaders;
+                    res.writeHead(status, hdrs);
+                    res.end(JSON.stringify({
+                        error: failRes.locked
+                            ? 'Too many failed attempts. IP locked for 15 minutes.'
+                            : (authMode === '2fa' ? 'Unauthorized: deployer wallet signature and valid admin key are both required.' : 'Unauthorized: connected wallet is not the contract deployer/owner.'),
+                        retryAfterSec: failRes.retryAfterSec || undefined
+                    }));
+                    return;
+                }
+
+                clearAdminAuthFailures(ip);
+                const token = crypto.randomBytes(32).toString('hex');
+                const nowMs = Date.now();
+                const expiresAt = nowMs + ADMIN_SESSION_TTL_MS;
+                const methodLabel = authMode === '2fa' ? '2fa' : 'wallet';
+                adminSessions.set(token, {
+                    wallet: resolvedAdminOwnerWallet,
+                    ip,
+                    uaHash: hashUserAgent(req),
+                    authMethod: methodLabel,
+                    createdAt: nowMs,
+                    expiresAt
+                });
+                console.log(`[SECURITY] Admin ${methodLabel.toUpperCase()} session granted for owner ${resolvedAdminOwnerWallet.slice(0, 6)}...${resolvedAdminOwnerWallet.slice(-4)} from ${ip}`);
+
+                res.writeHead(200, jsonHeaders);
+                res.end(JSON.stringify({
+                    ok: true,
+                    token,
+                    expiresAt,
+                    wallet: resolvedAdminOwnerWallet,
+                    authMethod: methodLabel
+                }));
+                return;
+            } catch (err) {
+                res.writeHead(400, jsonHeaders);
+                res.end(JSON.stringify({ error: err.message || 'Bad request' }));
+                return;
+            }
+        }
+
+        res.writeHead(405, jsonHeaders);
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+    }
+
+    // Authenticated Oracle Admin Fair-Play Review API (Owner-Wallet Bearer / 2FA / Key + Brute-Force Lockout)
+    if (cleanUrl === '/api/admin/fairplay' || cleanUrl === '/api/admin/fairplay/resolve') {
+        const jsonHeaders = { ...adminNoIndexHeaders, 'Content-Type': 'application/json; charset=utf-8' };
+        const ip = getHttpClientIp(req);
+        const limitCheck = checkAdminIpRateAndLockout(ip);
+        if (!limitCheck.allowed) {
+            res.writeHead(limitCheck.status, { ...jsonHeaders, 'Retry-After': String(limitCheck.retryAfterSec) });
+            res.end(JSON.stringify({ error: limitCheck.reason, retryAfterSec: limitCheck.retryAfterSec }));
+            return;
+        }
+
+        const authCheck = authenticateAdminApiRequest(req, ip);
+        if (!authCheck.ok) {
+            if (authCheck.status === 401) {
+                const failRes = recordAdminAuthFailure(ip, 'api');
+                if (failRes.locked) {
+                    res.writeHead(429, { ...jsonHeaders, 'Retry-After': String(failRes.retryAfterSec) });
+                    res.end(JSON.stringify({ error: 'Too many failed attempts. IP locked for 15 minutes.', retryAfterSec: failRes.retryAfterSec }));
+                    return;
+                }
+            }
+            res.writeHead(authCheck.status, jsonHeaders);
+            res.end(JSON.stringify({ error: authCheck.error }));
+            return;
+        }
+        clearAdminAuthFailures(ip);
+
+        if (cleanUrl === '/api/admin/fairplay' && req.method === 'GET') {
+            const urlObj = new URL(req.url || '/', 'http://localhost');
+            const walletQuery = (urlObj.searchParams.get('wallet') || '').trim();
+            if (walletQuery) {
+                const lookup = social.lookupFairPlayWallet(walletQuery);
+                res.writeHead(200, jsonHeaders);
+                res.end(JSON.stringify({ ok: true, query: walletQuery, lookup }));
+                return;
+            }
+
+            const holds = [];
+            pendingFairPlayHolds.forEach((h) => {
+                holds.push({
+                    matchId: h.matchId,
+                    winnerColor: h.winnerColor,
+                    winnerWallet: h.winnerWallet,
+                    cleanOpponentWallet: h.cleanOpponentWallet,
+                    whiteWallet: h.whiteWallet || null,
+                    blackWallet: h.blackWallet || null,
+                    whiteUsername: h.whiteUsername || (h.whiteWallet ? social.getDisplayName(h.whiteWallet) : 'White'),
+                    blackUsername: h.blackUsername || (h.blackWallet ? social.getDisplayName(h.blackWallet) : 'Black'),
+                    wagerEth: h.wagerEth || 0,
+                    timeControlName: h.timeControlName || 'blitz',
+                    fundedFromVault: Boolean(h.fundedFromVault),
+                    cubeMultiplier: Number(h.cubeMultiplier || 1),
+                    reason: h.reason || 'completed',
+                    pgn: h.pgn || '',
+                    initialFen: h.initialFen || null,
+                    moveCount: Number(h.moveCount || 0),
+                    createdAt: h.createdAt,
+                    auditReport: h.auditReport || null,
+                    rehydratedFromDisk: !h.room && !rooms.has(h.matchId)
+                });
+            });
+            holds.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+            const reviewQueue = social.getFairPlayReviewQueue();
+            if (reviewQueue && reviewQueue.stats) {
+                reviewQueue.stats.pendingHoldsCount = holds.length;
+            }
+
+            res.writeHead(200, jsonHeaders);
+            res.end(JSON.stringify({
+                oracleWallet: serverWallet.address,
+                ownerWallet: resolvedAdminOwnerWallet,
+                contractAddress: CONTRACT_ADDRESS,
+                chainId: activeChainId,
+                isV2Contract,
+                authMode: getEffectiveAdminAuthMode(),
+                authMethod: authCheck.authMethod,
+                customPathActive: ADMIN_CUSTOM_PATH_ACTIVE,
+                pendingHolds: holds,
+                ...reviewQueue
+            }));
+            return;
+        }
+
+        if (cleanUrl === '/api/admin/fairplay/resolve' && req.method === 'POST') {
+            try {
+                const body = await readJsonBodyLimited(req);
+                const action = String(body.action || '');
+                const note = String(body.note || '').slice(0, 240);
+
+                if (action === 'set_wallet_status') {
+                    const updated = social.setWalletFairPlayStatus(body.wallet, body.status, note);
+                    if (!updated) {
+                        res.writeHead(400, jsonHeaders);
+                        res.end(JSON.stringify({ error: 'Invalid wallet or status (clean|watch|flagged|banned).' }));
+                        return;
+                    }
+                    if (typeof social.flush === 'function') await social.flush();
+                    res.writeHead(200, jsonHeaders);
+                    res.end(JSON.stringify({ ok: true, profile: updated }));
+                    return;
+                }
+
+                const matchId = String(body.matchId || '').trim();
+                let hold = pendingFairPlayHolds.get(matchId) ||
+                    [...pendingFairPlayHolds.values()].find(h => h.matchId.toLowerCase() === matchId.toLowerCase());
+
+                if (!hold && matchId && typeof social.getFairPlayHold === 'function') {
+                    const persisted = social.getFairPlayHold(matchId);
+                    if (persisted && persisted.status === 'pending') {
+                        hold = { ...persisted, room: null };
+                    }
+                }
+
+                if (!hold) {
+                    if (matchId && (action === 'dismiss_flag' || action === 'confirm_violation')) {
+                        social.resolveFairPlayFlag(matchId, action === 'dismiss_flag' ? 'resolved_clean' : 'resolved_violation');
+                        if (action === 'confirm_violation' && body.wallet) {
+                            social.setWalletFairPlayStatus(body.wallet, body.status || 'banned', note || 'Confirmed fair-play violation');
+                        }
+                        if (typeof social.flush === 'function') await social.flush();
+                        res.writeHead(200, jsonHeaders);
+                        res.end(JSON.stringify({ ok: true, matchId, action }));
+                        return;
+                    }
+                    res.writeHead(404, jsonHeaders);
+                    res.end(JSON.stringify({ error: 'No pending Fair-Play hold found for matchId.' }));
+                    return;
+                }
+
+                const resolvedRoom = hold.room || hydrateRoomFromPersistedHold(hold);
+                const hydratedAfterRestart = !hold.room && !rooms.has(hold.matchId);
+                pendingFairPlayHolds.delete(hold.matchId);
+
+                if (action === 'approve_payout') {
+                    social.resolveFairPlayFlag(hold.matchId, 'resolved_clean');
+                    social.markFairPlayHoldResolved(hold.matchId, 'approve_payout', note);
+                    if (typeof social.flush === 'function') await social.flush();
+                    relayer.enqueueResolve(hold.matchId, hold.winnerWallet, resolvedRoom, hold.winnerColor, hold.reason);
+                    broadcastToRoom(hold.matchId, { type: 'FAIRPLAY_HOLD_RESOLVED', resolution: 'approved', matchId: hold.matchId });
+                } else if (action === 'refund_both') {
+                    social.resolveFairPlayFlag(hold.matchId, 'resolved_violation');
+                    if (body.banSuspect && hold.winnerWallet) {
+                        social.setWalletFairPlayStatus(hold.winnerWallet, 'banned', note || 'Fair-play hold refunded');
+                    }
+                    social.markFairPlayHoldResolved(hold.matchId, 'refund_both', note);
+                    if (typeof social.flush === 'function') await social.flush();
+                    relayer.enqueueAbort(hold.matchId, resolvedRoom);
+                    broadcastToRoom(hold.matchId, { type: 'FAIRPLAY_HOLD_RESOLVED', resolution: 'refunded', matchId: hold.matchId });
+                } else if (action === 'award_opponent') {
+                    social.resolveFairPlayFlag(hold.matchId, 'resolved_violation');
+                    if (hold.winnerWallet) {
+                        social.setWalletFairPlayStatus(hold.winnerWallet, 'banned', note || 'Fair-play violation forfeiture');
+                    }
+                    social.markFairPlayHoldResolved(hold.matchId, 'award_opponent', note);
+                    if (typeof social.flush === 'function') await social.flush();
+                    const oppColor = hold.winnerColor === 'w' ? 'b' : 'w';
+                    relayer.enqueueResolve(hold.matchId, hold.cleanOpponentWallet, resolvedRoom, oppColor, 'fairplay_forfeit');
+                    broadcastToRoom(hold.matchId, { type: 'FAIRPLAY_HOLD_RESOLVED', resolution: 'forfeited_to_opponent', matchId: hold.matchId });
+                } else {
+                    pendingFairPlayHolds.set(hold.matchId, hold);
+                    res.writeHead(400, jsonHeaders);
+                    res.end(JSON.stringify({ error: 'Unknown action. Use approve_payout | refund_both | award_opponent | set_wallet_status.' }));
+                    return;
+                }
+
+                res.writeHead(200, jsonHeaders);
+                res.end(JSON.stringify({ ok: true, matchId: hold.matchId, action, hydratedAfterRestart }));
+                return;
+            } catch (err) {
+                res.writeHead(400, jsonHeaders);
+                res.end(JSON.stringify({ error: err.message || 'Bad request' }));
+                return;
+            }
+        }
+
+        res.writeHead(405, jsonHeaders);
+        res.end(JSON.stringify({ error: 'Method Not Allowed' }));
+        return;
+    }
+
     if (req.method !== 'GET' && req.method !== 'HEAD') {
         res.writeHead(405, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Method Not Allowed');
         return;
     }
 
-    const cleanUrl = (req.url || '/').split('?')[0];
     if (cleanUrl === '/health') {
         res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('ok');
+        return;
+    }
+
+    // Dedicated Fair-Play Admin Dashboard route (custom secret ADMIN_PATH or /admin fallback)
+    if (cleanUrl === ADMIN_ROUTE_PATH || cleanUrl === ADMIN_ROUTE_PATH + '/') {
+        const publicAdminPath = path.join(PUBLIC_ROOT, 'admin.html');
+        const rootAdminPath = path.resolve(__dirname, 'admin.html');
+        const targetAdminPath = fs.existsSync(publicAdminPath)
+            ? publicAdminPath
+            : (fs.existsSync(rootAdminPath) ? rootAdminPath : null);
+        if (!targetAdminPath) {
+            res.writeHead(404, { ...adminNoIndexHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('Admin dashboard file (public/admin.html) not found.');
+            return;
+        }
+        fs.readFile(targetAdminPath, (err, content) => {
+            if (err) {
+                res.writeHead(500, { ...adminNoIndexHeaders, 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Failed to load admin dashboard.');
+                return;
+            }
+            res.writeHead(200, {
+                ...adminNoIndexHeaders,
+                'Content-Type': 'text/html; charset=utf-8'
+            });
+            if (req.method === 'HEAD') res.end();
+            else res.end(content);
+        });
         return;
     }
 
@@ -1140,6 +1840,13 @@ function createRoomInstance(matchId, overrides = {}) {
         bountyRewardEth: overrides.bountyRewardEth || 0,
         lastPoolSnapshot: null,
         lastPoolTotalEth: 0,
+        moveTelemetry: [],
+        lastMoveRecordedAt: null,
+        fairPlayReport: null,
+        fairPlayTelemetry: {
+            w: { tabBlurs: 0, totalBlurMs: 0, midGameFenCopies: 0, pendingBlurCount: 0, pendingBlurMs: 0, pendingFenCopy: false, lastEventAt: 0 },
+            b: { tabBlurs: 0, totalBlurMs: 0, midGameFenCopies: 0, pendingBlurCount: 0, pendingBlurMs: 0, pendingFenCopy: false, lastEventAt: 0 }
+        },
         idleTime: 0,
         txPending: false,
         isPaidMode: false,
@@ -1273,12 +1980,14 @@ async function updateRatingsAfterGame(whiteWallet, blackWallet, winnerWallet, ro
     setRating(cleanBlack, format, newBlack);
     await saveRatings();
 
-    for (const [, player] of room.players) {
-        if (player.wallet) {
-            sendSafe(player.ws, {
-                type: 'RATINGS_UPDATED',
-                ratings: getRatingsObject(player.wallet)
-            });
+    if (room && room.players && typeof room.players.entries === 'function') {
+        for (const [, player] of room.players) {
+            if (player.wallet) {
+                sendSafe(player.ws, {
+                    type: 'RATINGS_UPDATED',
+                    ratings: getRatingsObject(player.wallet)
+                });
+            }
         }
     }
 
@@ -1834,6 +2543,514 @@ async function verifyPaidRoomOnChain(room, matchId, maxAttempts = 5) {
     return false;
 }
 
+// =====================================================================
+// 6B. MULTI-LAYERED FAIR-PLAY & ANTI-CHEAT AUDIT ENGINE (WORKER THREAD)
+// =====================================================================
+const FAIRPLAY_WORKER_SOURCE = `
+const { parentPort, workerData } = require('worker_threads');
+const { Chess } = require('chess.js');
+
+const PIECE_VALUES = { p: 100, n: 320, b: 335, r: 500, q: 900, k: 20000 };
+const PST = {
+    p: [0,0,0,0,0,0,0,0, 50,55,55,60,60,55,55,50, 14,14,24,32,32,24,14,14, 5,5,12,26,26,12,5,5, 0,0,0,22,22,0,0,0, 5,-5,-10,0,0,-10,-5,5, 5,10,10,-20,-20,10,10,5, 0,0,0,0,0,0,0,0],
+    n: [-50,-40,-30,-30,-30,-30,-40,-50, -40,-20,0,0,0,0,-20,-40, -30,0,12,16,16,12,0,-30, -30,5,16,22,22,16,5,-30, -30,0,16,22,22,16,0,-30, -30,5,12,16,16,12,5,-30, -40,-20,0,5,5,0,-20,-40, -50,-40,-30,-30,-30,-30,-40,-50],
+    b: [-20,-10,-10,-10,-10,-10,-10,-20, -10,0,0,0,0,0,0,-10, -10,0,8,12,12,8,0,-10, -10,6,6,12,12,6,6,-10, -10,0,12,12,12,12,0,-10, -10,10,10,10,10,10,10,-10, -10,6,0,0,0,0,6,-10, -20,-10,-10,-10,-10,-10,-10,-20],
+    r: [0,0,0,0,0,0,0,0, 8,14,14,14,14,14,14,8, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, -5,0,0,0,0,0,0,-5, 0,0,0,6,6,0,0,0],
+    q: [-20,-10,-10,-5,-5,-10,-10,-20, -10,0,0,0,0,0,0,-10, -10,0,5,5,5,5,0,-10, -5,0,5,5,5,5,0,-5, 0,0,5,5,5,5,0,-5, -10,5,5,5,5,5,0,-10, -10,0,5,0,0,0,0,-10, -20,-10,-10,-5,-5,-10,-10,-20],
+    k: [-30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -30,-40,-40,-50,-50,-40,-40,-30, -20,-30,-30,-40,-40,-30,-30,-20, -10,-20,-20,-20,-20,-20,-20,-10, 20,20,0,0,0,0,20,20, 20,30,10,0,0,10,30,20]
+};
+
+function isOver(c) { return typeof c.isGameOver === 'function' ? c.isGameOver() : c.game_over(); }
+function isMate(c) { return typeof c.isCheckmate === 'function' ? c.isCheckmate() : c.in_checkmate(); }
+function isDraw(c) {
+    if (typeof c.isDraw === 'function') return c.isDraw();
+    return c.in_draw() || c.in_stalemate() || c.in_threefold_repetition() || c.insufficient_material();
+}
+
+function evalWhite(c) {
+    if (isMate(c)) return c.turn() === 'w' ? -10000 : 10000;
+    if (isDraw(c)) return 0;
+    const b = c.board();
+    let score = 0;
+    let wb = 0, bb = 0;
+    for (let r = 0; r < 8; r++) {
+        for (let col = 0; col < 8; col++) {
+            const p = b[r][col];
+            if (!p) continue;
+            if (p.type === 'b') p.color === 'w' ? wb++ : bb++;
+            const idx = p.color === 'w' ? (r * 8 + col) : ((7 - r) * 8 + col);
+            const val = (PIECE_VALUES[p.type] || 0) + ((PST[p.type] && PST[p.type][idx]) || 0);
+            score += p.color === 'w' ? val : -val;
+        }
+    }
+    if (wb >= 2) score += 30;
+    if (bb >= 2) score -= 30;
+    return score;
+}
+
+function order(moves) {
+    return moves.sort((a, b) => {
+        const sa = (a.captured ? (PIECE_VALUES[a.captured] * 10 - PIECE_VALUES[a.piece]) : 0) + (a.promotion ? 850 : 0);
+        const sb = (b.captured ? (PIECE_VALUES[b.captured] * 10 - PIECE_VALUES[b.piece]) : 0) + (b.promotion ? 850 : 0);
+        return sb - sa;
+    });
+}
+
+let deadline = 0;
+let nodes = 0;
+function timeUp() {
+    nodes++;
+    return (nodes & 255) === 0 && Date.now() >= deadline;
+}
+
+function quiesce(c, alpha, beta, maxW, qd) {
+    const sp = evalWhite(c);
+    if (qd <= 0 || isOver(c) || timeUp()) return sp;
+    if (maxW) {
+        if (sp >= beta) return beta;
+        if (sp > alpha) alpha = sp;
+    } else {
+        if (sp <= alpha) return alpha;
+        if (sp < beta) beta = sp;
+    }
+    const caps = order(c.moves({ verbose: true }).filter(m => m.captured || m.promotion));
+    for (let i = 0; i < caps.length; i++) {
+        c.move(caps[i]);
+        const s = quiesce(c, alpha, beta, !maxW, qd - 1);
+        c.undo();
+        if (maxW) {
+            if (s >= beta) return beta;
+            if (s > alpha) alpha = s;
+        } else {
+            if (s <= alpha) return alpha;
+            if (s < beta) beta = s;
+        }
+    }
+    return maxW ? alpha : beta;
+}
+
+function ab(c, depth, alpha, beta, maxW) {
+    if (isOver(c) || timeUp()) return evalWhite(c);
+    if (depth <= 0) return quiesce(c, alpha, beta, maxW, 2);
+    const moves = order(c.moves({ verbose: true }));
+    if (maxW) {
+        let best = -Infinity;
+        for (let i = 0; i < moves.length; i++) {
+            c.move(moves[i]);
+            const v = ab(c, depth - 1, alpha, beta, false);
+            c.undo();
+            if (v > best) best = v;
+            if (v > alpha) alpha = v;
+            if (beta <= alpha) break;
+        }
+        return best;
+    } else {
+        let best = Infinity;
+        for (let i = 0; i < moves.length; i++) {
+            c.move(moves[i]);
+            const v = ab(c, depth - 1, alpha, beta, true);
+            c.undo();
+            if (v < best) best = v;
+            if (v < beta) beta = v;
+            if (beta <= alpha) break;
+        }
+        return best;
+    }
+}
+
+function cpToWinPct(cp) {
+    const clamped = Math.max(-1000, Math.min(1000, cp));
+    return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * clamped)) - 1);
+}
+
+function moveAccuracyFromDrop(winDrop) {
+    const d = Math.max(0, winDrop);
+    const acc = 103.1668 * Math.exp(-0.04354 * d) - 3.1669;
+    return Math.max(0, Math.min(100, acc));
+}
+
+function scorePositionMoves(fen, playedFrom, playedTo, playedPromo) {
+    const c = new Chess();
+    if (c.load(fen) === false) return null;
+    const isWhite = c.turn() === 'w';
+    const legal = order(c.moves({ verbose: true }));
+    if (legal.length <= 2) return null;
+
+    const scored = [];
+    for (let i = 0; i < legal.length; i++) {
+        const m = legal[i];
+        c.move(m);
+        const valWhite = ab(c, 1, -Infinity, Infinity, !isWhite);
+        c.undo();
+        const valMover = isWhite ? valWhite : -valWhite;
+        scored.push({ from: m.from, to: m.to, promotion: m.promotion || 'q', score: valMover });
+        if (Date.now() >= deadline) break;
+    }
+    if (scored.length === 0) return null;
+    scored.sort((a, b) => b.score - a.score);
+
+    const bestScore = scored[0].score;
+    const secondScore = scored.length > 1 ? scored[1].score : bestScore;
+    const playedIdx = scored.findIndex(x => x.from === playedFrom && x.to === playedTo && (!playedPromo || !x.promotion || x.promotion === playedPromo));
+    const playedScore = playedIdx !== -1 ? scored[playedIdx].score : (bestScore - 150);
+
+    return {
+        bestScore,
+        secondScore,
+        playedScore,
+        rank: playedIdx !== -1 ? (playedIdx + 1) : scored.length,
+        legalCount: legal.length
+    };
+}
+
+function summarizeSide(color, moves, rawTele, elo, hasCustomFen) {
+    const sideMoves = moves.filter(m => m.color === color);
+    const minPlyToCount = hasCustomFen ? 2 : 8;
+    let decisionsCounted = 0;
+    let totalCpl = 0;
+    let accScores = [];
+    let top1Hits = 0;
+    let top2Hits = 0;
+    let fastComplexHits = 0;
+    let fastComplexTotal = 0;
+    let blurMoves = 0;
+    let blurTop1Hits = 0;
+    const nonForcedThinks = [];
+
+    for (const m of sideMoves) {
+        if (!m.isPremove && m.legalMoveCount > 2 && m.ply >= 4 && typeof m.thinkMs === 'number' && m.thinkMs >= 150) {
+            nonForcedThinks.push(m.thinkMs);
+        }
+        if (m.ply < minPlyToCount || m.legalMoveCount <= 2) continue;
+        if (Date.now() >= deadline) break;
+
+        const evalRes = scorePositionMoves(m.fenBefore, m.from, m.to, m.promotion);
+        if (!evalRes) continue;
+        // Skip completely decided positions (|eval| > 480cp) per Regan/Lichess methodology
+        if (Math.abs(evalRes.bestScore) > 480) continue;
+
+        decisionsCounted++;
+        const cpl = Math.max(0, Math.min(1000, evalRes.bestScore - evalRes.playedScore));
+        totalCpl += cpl;
+
+        const winBefore = cpToWinPct(evalRes.bestScore);
+        const winAfter = cpToWinPct(evalRes.playedScore);
+        accScores.push(moveAccuracyFromDrop(winBefore - winAfter));
+
+        const isTop1 = evalRes.rank === 1 || cpl <= 10;
+        const isTop2 = evalRes.rank <= 2 || cpl <= 25;
+        if (isTop1) top1Hits++;
+        if (isTop2) top2Hits++;
+
+        if (!m.isPremove && evalRes.legalCount >= 28 && m.thinkMs > 0 && m.thinkMs <= 950) {
+            fastComplexTotal++;
+            if (isTop1) fastComplexHits++;
+        }
+
+        if (m.tabBlurBeforeMoveMs >= 1200 && m.tabBlurBeforeMoveMs <= 30000) {
+            blurMoves++;
+            if (isTop1) blurTop1Hits++;
+        }
+    }
+
+    const acpl = decisionsCounted > 0 ? Number((totalCpl / decisionsCounted).toFixed(1)) : null;
+    const accuracy = accScores.length > 0
+        ? Number((accScores.reduce((a, b) => a + b, 0) / accScores.length).toFixed(1))
+        : null;
+    const top1Rate = decisionsCounted > 0 ? Number(((top1Hits / decisionsCounted) * 100).toFixed(1)) : null;
+    const top2Rate = decisionsCounted > 0 ? Number(((top2Hits / decisionsCounted) * 100).toFixed(1)) : null;
+
+    // Timing flatness (Coefficient of Variation = stdDev / mean)
+    let meanThinkMs = null;
+    let timingCv = null;
+    if (nonForcedThinks.length >= 6) {
+        meanThinkMs = nonForcedThinks.reduce((a, b) => a + b, 0) / nonForcedThinks.length;
+        const variance = nonForcedThinks.reduce((a, t) => a + Math.pow(t - meanThinkMs, 2), 0) / nonForcedThinks.length;
+        const stdDev = Math.sqrt(variance);
+        timingCv = meanThinkMs > 0 ? Number((stdDev / meanThinkMs).toFixed(2)) : null;
+    }
+
+    const tabBlurs = Number((rawTele && rawTele.tabBlurs) || 0);
+    const midGameFenCopies = Number((rawTele && rawTele.midGameFenCopies) || 0);
+    const blurTop1Pct = blurMoves >= 3 ? Number(((blurTop1Hits / blurMoves) * 100).toFixed(1)) : null;
+
+    // Multi-signal risk synthesis (0 - 100)
+    let riskScore = 0;
+    const reasons = [];
+
+    if (decisionsCounted >= 8 && accuracy !== null && acpl !== null) {
+        const expectedAcc = Math.min(93, Math.max(66, 62 + ((elo - 1200) / 1000) * 24));
+        const accExcess = accuracy - expectedAcc;
+        if (accuracy >= 95 && acpl <= 15) {
+            riskScore += 38;
+            reasons.push(\`Extreme accuracy (\${accuracy}%, ACPL \${acpl}) over \${decisionsCounted} decisions\`);
+        } else if (accExcess >= 11 && acpl <= 26) {
+            riskScore += 24;
+            reasons.push(\`Accuracy (\${accuracy}%) well above Elo expectation (\${elo})\`);
+        }
+        if (top1Rate >= 78 && decisionsCounted >= 10) {
+            riskScore += 16;
+            reasons.push(\`High top-1 engine agreement (\${top1Rate}%)\`);
+        }
+    }
+
+    if (timingCv !== null && nonForcedThinks.length >= 9 && meanThinkMs >= 1600 && timingCv <= 0.28) {
+        riskScore += 20;
+        reasons.push(\`Robotic move timing uniformity (CV=\${timingCv}, avg \${(meanThinkMs / 1000).toFixed(1)}s)\`);
+    }
+
+    if (fastComplexHits >= 4 && fastComplexTotal >= 4) {
+        riskScore += 16;
+        reasons.push(\`\${fastComplexHits} instant (<1s) best moves in high-branching positions\`);
+    }
+
+    if (blurMoves >= 4 && blurTop1Pct !== null && blurTop1Pct >= 65) {
+        riskScore += 26;
+        reasons.push(\`Tab-switch before \${blurMoves} moves with \${blurTop1Pct}% top-1 match rate\`);
+    } else if (tabBlurs >= 6 && sideMoves.length >= 10 && (tabBlurs / sideMoves.length) >= 0.4) {
+        riskScore += 14;
+        reasons.push(\`Frequent mid-game tab switching (\${tabBlurs} blurs)\`);
+    }
+
+    if (midGameFenCopies >= 1) {
+        riskScore += Math.min(30, midGameFenCopies * 18);
+        reasons.push(\`Mid-game FEN/PGN copied \${midGameFenCopies}x during live play\`);
+    }
+
+    riskScore = Math.max(0, Math.min(100, Math.round(riskScore)));
+    const verdict = riskScore >= 72 ? 'high_risk' : (riskScore >= 45 ? 'elevated' : 'clean');
+
+    return {
+        decisionsCounted,
+        accuracy,
+        acpl,
+        top1Rate,
+        top2Rate,
+        meanThinkMs: meanThinkMs !== null ? Math.round(meanThinkMs) : null,
+        timingCv,
+        tabBlurs,
+        blurMoves,
+        blurTop1Pct,
+        midGameFenCopies,
+        fastComplexHits,
+        riskScore,
+        verdict,
+        reasons
+    };
+}
+
+try {
+    deadline = Date.now() + (workerData.budgetMs || 1800);
+    const white = summarizeSide('w', workerData.moves || [], workerData.telemetry?.w, workerData.whiteElo || 2000, !!workerData.initialFen);
+    const black = summarizeSide('b', workerData.moves || [], workerData.telemetry?.b, workerData.blackElo || 2000, !!workerData.initialFen);
+    const maxRisk = Math.max(white.riskScore || 0, black.riskScore || 0);
+    parentPort.postMessage({
+        ok: true,
+        white,
+        black,
+        verdict: maxRisk >= 72 ? 'high_risk' : (maxRisk >= 45 ? 'elevated' : 'clean')
+    });
+} catch (err) {
+    parentPort.postMessage({ ok: false, error: err.message });
+}
+`;
+
+const fairPlayAuditQueue = [];
+let fairPlayWorkerBusy = false;
+
+function enqueueFairPlayWorkerAudit(payload) {
+    return new Promise((resolve) => {
+        if (fairPlayAuditQueue.length >= 40) {
+            resolve(null);
+            return;
+        }
+        fairPlayAuditQueue.push({ payload, resolve });
+        drainFairPlayAuditQueue();
+    });
+}
+
+function drainFairPlayAuditQueue() {
+    if (fairPlayWorkerBusy || fairPlayAuditQueue.length === 0) return;
+    fairPlayWorkerBusy = true;
+    const job = fairPlayAuditQueue.shift();
+
+    let settled = false;
+    const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        fairPlayWorkerBusy = false;
+        job.resolve(result);
+        if (fairPlayAuditQueue.length > 0) setImmediate(drainFairPlayAuditQueue);
+    };
+
+    try {
+        const worker = new Worker(FAIRPLAY_WORKER_SOURCE, {
+            eval: true,
+            workerData: job.payload
+        });
+        const hardTimeout = setTimeout(() => {
+            try { worker.terminate(); } catch (_) {}
+            finish(null);
+        }, (job.payload.budgetMs || 1800) + 1200);
+
+        worker.on('message', (msg) => {
+            clearTimeout(hardTimeout);
+            try { worker.terminate(); } catch (_) {}
+            finish(msg && msg.ok ? msg : null);
+        });
+        worker.on('error', () => {
+            clearTimeout(hardTimeout);
+            finish(null);
+        });
+        worker.on('exit', () => {
+            clearTimeout(hardTimeout);
+            finish(null);
+        });
+    } catch (err) {
+        console.warn('[FAIRPLAY] Worker launch warning:', err.message);
+        finish(null);
+    }
+}
+
+function computePreSettlementBehavioralRisk(room, color) {
+    if (!room || !color || !room.fairPlayTelemetry || !room.fairPlayTelemetry[color]) return 0;
+    const tele = room.fairPlayTelemetry[color];
+    const sideMoves = (room.moveTelemetry || []).filter(m => m.color === color);
+    let score = 0;
+
+    if (tele.midGameFenCopies >= 1) score += Math.min(45, tele.midGameFenCopies * 25);
+    if (sideMoves.length >= 8 && tele.tabBlurs >= 5 && (tele.tabBlurs / sideMoves.length) >= 0.45) {
+        score += 30;
+    }
+
+    const nonForced = sideMoves.filter(m => !m.isPremove && m.legalMoveCount > 2 && m.ply >= 4 && m.thinkMs >= 150).map(m => m.thinkMs);
+    if (nonForced.length >= 10) {
+        const mean = nonForced.reduce((a, b) => a + b, 0) / nonForced.length;
+        const std = Math.sqrt(nonForced.reduce((a, t) => a + Math.pow(t - mean, 2), 0) / nonForced.length);
+        if (mean >= 1800 && (std / mean) <= 0.25) score += 25;
+    }
+
+    return Math.min(100, score);
+}
+
+async function runPostGameFairPlayAudit(room, matchId, winnerColor, reason, holdForReview = false) {
+    if (!room || !room.moveTelemetry || room.moveTelemetry.length < 8) return null;
+    const fmt = ratingBucketForFormat(room.timeControlName);
+    const whiteElo = room.whiteWallet ? getRating(room.whiteWallet, fmt) : 2000;
+    const blackElo = room.blackWallet ? getRating(room.blackWallet, fmt) : 2000;
+
+    const audit = await enqueueFairPlayWorkerAudit({
+        matchId,
+        moves: room.moveTelemetry,
+        telemetry: room.fairPlayTelemetry,
+        whiteElo,
+        blackElo,
+        initialFen: room.initialFen || null,
+        budgetMs: 1800
+    });
+    if (!audit) return null;
+
+    const { whiteUser, blackUser } = getRoomPlayerNames(room);
+    const report = {
+        matchId,
+        whiteWallet: room.whiteWallet || null,
+        blackWallet: room.blackWallet || null,
+        whiteName: whiteUser || 'White',
+        blackName: blackUser || 'Black',
+        winnerColor: winnerColor || null,
+        reason: reason || 'completed',
+        isPaidMode: !!room.isPaidMode,
+        wagerEth: room.wagerEth || 0,
+        timeControl: room.timeControlName || 'blitz',
+        pgn: typeof room.chess.pgn === 'function' ? room.chess.pgn() : '',
+        initialFen: room.initialFen || null,
+        moveCount: room.moveTelemetry.length,
+        white: audit.white,
+        black: audit.black,
+        verdict: audit.verdict,
+        heldForReview: !!holdForReview
+    };
+
+    room.fairPlayReport = report;
+    social.recordFairPlayAudit(report);
+
+    broadcastToRoom(matchId, {
+        type: 'FAIRPLAY_REPORT',
+        matchId,
+        verdict: report.verdict,
+        heldForReview: report.heldForReview,
+        white: {
+            accuracy: report.white.accuracy,
+            acpl: report.white.acpl,
+            top1Rate: report.white.top1Rate,
+            decisionsCounted: report.white.decisionsCounted,
+            verdict: report.white.verdict
+        },
+        black: {
+            accuracy: report.black.accuracy,
+            acpl: report.black.acpl,
+            top1Rate: report.black.top1Rate,
+            decisionsCounted: report.black.decisionsCounted,
+            verdict: report.black.verdict
+        }
+    });
+
+    return report;
+}
+
+function submitPaidMatchSettlementNow(room, matchId, winnerColor, winnerWallet, reason) {
+    if (!room || room._settlementSubmitted) return;
+    room._settlementSubmitted = true;
+    room.txPending = true;
+
+    if (isV2Contract && room.whiteWallet && room.blackWallet) {
+        const cleanMatchId = ensureBytes32(matchId);
+        const moveCount = room.chess.history().length;
+        const fenHash = ethers.id(room.chess.fen());
+        const cubeMultiplier = room.cubeMultiplier || 1;
+        const checksumWinner = ethers.getAddress(winnerWallet);
+
+        const settlement = {
+            matchId: cleanMatchId,
+            winnerWallet: checksumWinner,
+            winnerColor,
+            reason,
+            moveCount,
+            fenHash,
+            cubeMultiplier,
+            sigWhite: null,
+            sigBlack: null,
+            submitted: false,
+            fallbackTimer: null
+        };
+        room.pendingSettlement = settlement;
+
+        broadcastToRoom(matchId, {
+            type: 'SETTLEMENT_SIGN_REQUEST',
+            matchId,
+            domain: getEip712Domain(),
+            types: STATE_SETTLEMENT_TYPES,
+            value: {
+                matchId: cleanMatchId,
+                winner: checksumWinner,
+                moveCount,
+                fenHash,
+                cubeMultiplier
+            }
+        });
+
+        settlement.fallbackTimer = setTimeout(() => {
+            if (!settlement.submitted) {
+                settlement.submitted = true;
+                console.log(`[ZERO-TRUST] Co-sign timeout for ${cleanMatchId} — falling back to oracle resolveMatch.`);
+                relayer.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
+            }
+        }, COSIGN_SETTLEMENT_TIMEOUT_MS);
+    } else {
+        relayer.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
+    }
+}
+
 function abortRoomAndRefund(room, matchId, reason = 'opening_timeout') {
     if (!room || room.gameEnded) return;
     room.gameEnded = true;
@@ -1865,57 +3082,82 @@ function finalizeGameEnd(room, matchId, winnerColor, reason) {
     else if (winnerColor === 'b') winnerWallet = room.blackWallet || ethers.ZeroAddress;
 
     if (room.isPaidMode) {
-        room.txPending = true;
+        const winnerBehavRisk = winnerColor ? computePreSettlementBehavioralRisk(room, winnerColor) : 0;
+        const winnerAlreadyFlagged = winnerWallet && winnerWallet !== ethers.ZeroAddress && social.isWalletFairPlayFlagged(winnerWallet);
+        const needsPreSettlementAudit = Boolean(
+            winnerColor &&
+            room.moveTelemetry &&
+            room.moveTelemetry.length >= 12 &&
+            (winnerBehavRisk >= 65 || winnerAlreadyFlagged)
+        );
 
-        // V2 Hybrid Zero-Trust EIP-712 Co-Signed Settlement:
-        // Request both players to co-sign StateSettlement silently via their Vault Session Keys;
-        // automatically fall back to oracle resolveMatch if both sigs do not arrive within 6.5s.
-        if (isV2Contract && room.whiteWallet && room.blackWallet) {
-            const cleanMatchId = ensureBytes32(matchId);
-            const moveCount = room.chess.history().length;
-            const fenHash = ethers.id(room.chess.fen());
-            const cubeMultiplier = room.cubeMultiplier || 1;
-            const checksumWinner = ethers.getAddress(winnerWallet);
-
-            const settlement = {
-                matchId: cleanMatchId,
-                winnerWallet: checksumWinner,
-                winnerColor,
-                reason,
-                moveCount,
-                fenHash,
-                cubeMultiplier,
-                sigWhite: null,
-                sigBlack: null,
-                submitted: false,
-                fallbackTimer: null
-            };
-            room.pendingSettlement = settlement;
-
-            const signPayload = {
-                type: 'SETTLEMENT_SIGN_REQUEST',
+        if (needsPreSettlementAudit) {
+            room.txPending = true;
+            broadcastToRoom(matchId, {
+                type: 'FAIRPLAY_AUDIT_PENDING',
                 matchId,
-                domain: getEip712Domain(),
-                types: STATE_SETTLEMENT_TYPES,
-                value: {
-                    matchId: cleanMatchId,
-                    winner: checksumWinner,
-                    moveCount,
-                    fenHash,
-                    cubeMultiplier
-                }
-            };
-            broadcastToRoom(matchId, signPayload);
+                message: '🛡️ Running automated Fair-Play verification before settling payout...'
+            });
+            runPostGameFairPlayAudit(room, matchId, winnerColor, reason, false).then((report) => {
+                const winAudit = report ? (winnerColor === 'w' ? report.white : report.black) : null;
+                const confirmedSevere = Boolean(
+                    winAudit && (
+                        winAudit.riskScore >= 74 ||
+                        (winnerAlreadyFlagged && winAudit.riskScore >= 55) ||
+                        (winAudit.decisionsCounted >= 10 && winAudit.accuracy >= 95 && winAudit.acpl <= 16)
+                    )
+                );
 
-            settlement.fallbackTimer = setTimeout(() => {
-                if (!settlement.submitted) {
-                    settlement.submitted = true;
-                    console.log(`[ZERO-TRUST] Co-sign timeout for ${cleanMatchId} — falling back to oracle resolveMatch.`);
-                    relayer.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
+                if (confirmedSevere) {
+                    report.heldForReview = true;
+                    social.recordFairPlayAudit(report);
+                    const cleanOpponentWallet = (winnerColor === 'w' ? room.blackWallet : room.whiteWallet) || ethers.ZeroAddress;
+                    const { whiteUser, blackUser } = getRoomPlayerNames(room);
+                    const persistedHold = {
+                        matchId,
+                        winnerColor,
+                        winnerWallet,
+                        cleanOpponentWallet,
+                        whiteWallet: room.whiteWallet || null,
+                        blackWallet: room.blackWallet || null,
+                        whiteUsername: whiteUser || 'White',
+                        blackUsername: blackUser || 'Black',
+                        wagerEth: room.wagerEth || 0,
+                        wagerWhiteWei: room.wagerWhiteWei ? room.wagerWhiteWei.toString() : '0',
+                        wagerBlackWei: room.wagerBlackWei ? room.wagerBlackWei.toString() : '0',
+                        fundedFromVault: Boolean(room.fundedFromVault),
+                        cubeMultiplier: Number(room.cubeMultiplier || 1),
+                        timeControlName: room.timeControlName || 'blitz',
+                        reason,
+                        pgn: typeof room.chess.pgn === 'function' ? room.chess.pgn() : '',
+                        initialFen: room.initialFen || null,
+                        moveCount: room.chess.history().length,
+                        createdAt: Date.now(),
+                        auditReport: report,
+                        status: 'pending'
+                    };
+                    pendingFairPlayHolds.set(matchId, { ...persistedHold, room });
+                    if (typeof social.upsertFairPlayHold === 'function') {
+                        social.upsertFairPlayHold(persistedHold);
+                        if (typeof social.flush === 'function') {
+                            social.flush().catch(() => {});
+                        }
+                    }
+                    console.warn(`[FAIRPLAY] HELD & PERSISTED paid match ${matchId} for admin review (winner=${winnerWallet}, risk=${winAudit.riskScore}, reasons=${(winAudit.reasons || []).join('; ')})`);
+                    broadcastToRoom(matchId, {
+                        type: 'FAIRPLAY_HOLD_ACTIVE',
+                        matchId,
+                        message: '🛡️ Payout paused for Fair-Play Review due to anomalous telemetry. Funds remain safely locked in escrow pending verification.'
+                    });
+                } else {
+                    submitPaidMatchSettlementNow(room, matchId, winnerColor, winnerWallet, reason);
                 }
-            }, COSIGN_SETTLEMENT_TIMEOUT_MS);
+            }).catch(() => {
+                submitPaidMatchSettlementNow(room, matchId, winnerColor, winnerWallet, reason);
+            });
         } else {
-            relayer.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
+            submitPaidMatchSettlementNow(room, matchId, winnerColor, winnerWallet, reason);
+            runPostGameFairPlayAudit(room, matchId, winnerColor, reason, false).catch(() => {});
         }
     } else {
         if (room.bountyId && isV2Contract) {
@@ -1943,6 +3185,7 @@ function finalizeGameEnd(room, matchId, winnerColor, reason) {
         updateRatingsAfterGame(room.whiteWallet, room.blackWallet, winnerWallet, room).then((delta) => {
             recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet, reason, delta);
         });
+        runPostGameFairPlayAudit(room, matchId, winnerColor, reason, false).catch(() => {});
     }
 
     if (room.tourneyId && tournaments.has(room.tourneyId)) {
@@ -2062,6 +3305,20 @@ const heartbeatInterval = setInterval(() => {
     }
     for (const tc of Object.keys(vaultQueues)) {
         vaultQueues[tc] = vaultQueues[tc].filter(entry => entry.ws && entry.ws.readyState === WebSocket.OPEN);
+    }
+
+    // Purge expired admin sessions, nonces & stale rate-limit records
+    for (const [tok, sess] of adminSessions.entries()) {
+        if (now > sess.expiresAt) adminSessions.delete(tok);
+    }
+    for (const [n, p] of adminPendingNonces.entries()) {
+        if (now > p.expiresAt) adminPendingNonces.delete(n);
+    }
+    for (const [ipKey, rec] of adminIpLimiter.entries()) {
+        const lockedActive = rec.lockedUntil && now < rec.lockedUntil;
+        const recentReq = now - rec.reqWindowStart < ADMIN_RATE_WINDOW_MS * 2;
+        const recentFail = rec.firstFailAt && (now - rec.firstFailAt < ADMIN_FAIL_WINDOW_MS);
+        if (!lockedActive && !recentReq && !recentFail) adminIpLimiter.delete(ipKey);
     }
 
     // Expire stale pending vault agreements (> 20s)
@@ -2443,6 +3700,10 @@ server.on('connection', (ws, req) => {
                     sendSafe(ws, { type: 'ERROR', reason: 'Connect and verify your wallet to challenge a Position Bounty.' });
                     return;
                 }
+                if (social.isWalletFairPlayBanned(challenger)) {
+                    sendSafe(ws, { type: 'ERROR', reason: '🛡️ This wallet is restricted from Position Bounties due to a Fair-Play violation.' });
+                    return;
+                }
                 const cleanBountyId = String(message.bountyId || '').trim().toLowerCase();
                 const bRec = positionBounties.find(x => String(x.bountyId).toLowerCase() === cleanBountyId);
                 const nowSec = Math.floor(Date.now() / 1000);
@@ -2653,6 +3914,10 @@ server.on('connection', (ws, req) => {
                 const wallet = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
                 if (!wallet || !ethers.isAddress(wallet)) {
                     sendSafe(ws, { type: 'ERROR', reason: 'Authenticate your Web3 wallet session to use Instant Vault Matchmaking.' });
+                    return;
+                }
+                if (social.isWalletFairPlayBanned(wallet)) {
+                    sendSafe(ws, { type: 'ERROR', reason: '🛡️ This wallet is restricted from matchmaking due to a Fair-Play violation.' });
                     return;
                 }
 
@@ -3147,6 +4412,10 @@ server.on('connection', (ws, req) => {
                 const wallet = (requestedWallet && ws.socialWallet && ws.socialWallet.toLowerCase() === requestedWallet)
                     ? requestedWallet
                     : null;
+                if (wallet && social.isWalletFairPlayBanned(wallet)) {
+                    sendSafe(ws, { type: 'ERROR', reason: '🛡️ This wallet is restricted from matchmaking due to a Fair-Play violation.' });
+                    return;
+                }
                 const guestId = normalizeGuestId(message.guestId, ws.sessionId);
                 const username = await resolveParticipantName(message.username, wallet, guestId, ws.sessionId);
 
@@ -3640,6 +4909,83 @@ server.on('connection', (ws, req) => {
                 return;
             }
 
+            // ---------- FAIR-PLAY BEHAVIORAL TELEMETRY ----------
+            if (type === 'FAIRPLAY_TELEMETRY') {
+                if (!currentMatchId) return;
+                const room = rooms.get(currentMatchId);
+                if (!room || room.gameEnded || chessIsGameOver(room.chess)) return;
+                const player = room.players.get(ws.sessionId);
+                if (!player) return;
+
+                const tele = room.fairPlayTelemetry && room.fairPlayTelemetry[player.color];
+                if (!tele) return;
+
+                const now = Date.now();
+                if (now - (tele.lastEventAt || 0) < 250) return;
+                tele.lastEventAt = now;
+
+                const evt = String(message.event || '').toUpperCase();
+                if (evt === 'TAB_SWITCH' || evt === 'WINDOW_BLUR') {
+                    const dur = Math.max(0, Math.min(120000, Number(message.durationMs || 0)));
+                    if (dur >= 800) {
+                        tele.tabBlurs = Math.min(200, (tele.tabBlurs || 0) + 1);
+                        tele.totalBlurMs = (tele.totalBlurMs || 0) + dur;
+                        tele.pendingBlurCount = (tele.pendingBlurCount || 0) + 1;
+                        tele.pendingBlurMs = (tele.pendingBlurMs || 0) + dur;
+                    }
+                } else if (evt === 'FEN_COPY' || evt === 'PGN_COPY') {
+                    tele.midGameFenCopies = Math.min(50, (tele.midGameFenCopies || 0) + 1);
+                    tele.pendingFenCopy = true;
+                }
+                return;
+            }
+
+            // ---------- OPPONENT MANUAL FAIR-PLAY FLAG / DISPUTE ----------
+            if (type === 'FAIRPLAY_FLAG_MATCH') {
+                const targetMatchId = String(message.matchId || currentMatchId || '').trim();
+                if (!targetMatchId) return;
+                const room = rooms.get(targetMatchId);
+                const reporterWallet = ws.socialWallet || (room && room.players.get(ws.sessionId)?.wallet) || null;
+                let suspectWallet = message.suspectWallet || null;
+
+                if (room && !suspectWallet) {
+                    const mePlayer = room.players.get(ws.sessionId);
+                    if (mePlayer) {
+                        suspectWallet = mePlayer.color === 'w' ? room.blackWallet : room.whiteWallet;
+                    }
+                }
+
+                const resFlag = social.flagMatchForFairPlay(
+                    reporterWallet,
+                    targetMatchId,
+                    suspectWallet,
+                    message.reason || 'Suspected computer assistance'
+                );
+
+                if (!resFlag) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Could not submit Fair-Play flag.' });
+                    return;
+                }
+
+                if (resFlag.duplicate) {
+                    sendSafe(ws, { type: 'FAIRPLAY_FLAG_ACK', matchId: targetMatchId, duplicate: true, message: 'You already flagged this match for Fair-Play review.' });
+                    return;
+                }
+
+                sendSafe(ws, {
+                    type: 'FAIRPLAY_FLAG_ACK',
+                    matchId: targetMatchId,
+                    duplicate: false,
+                    message: '🛡️ Match flagged for Fair-Play review. Automated engine & timing forensics have been attached.'
+                });
+
+                // Trigger immediate background audit if game ended and hasn't been audited yet
+                if (room && room.gameEnded && !room.fairPlayReport && room.moveTelemetry && room.moveTelemetry.length >= 6) {
+                    runPostGameFairPlayAudit(room, targetMatchId, null, 'manual_flag', false).catch(() => {});
+                }
+                return;
+            }
+
             // ---------- CHESS MOVE ----------
             if (type === 'CHESS_MOVE') {
                 if (!currentMatchId) return;
@@ -3681,6 +5027,12 @@ server.on('connection', (ws, req) => {
                     }
                 }
 
+                const fenBeforeMove = room.chess.fen();
+                const legalMoveCountBefore = room.chess.moves().length;
+                const serverThinkMs = room.lastMoveRecordedAt
+                    ? Math.max(0, now - room.lastMoveRecordedAt)
+                    : (room.turnStartedAt ? Math.max(0, now - room.turnStartedAt) : 0);
+
                 let move = null;
                 try {
                     if (typeof message.from !== 'string' || typeof message.to !== 'string') throw new Error('bad input');
@@ -3694,6 +5046,31 @@ server.on('connection', (ws, req) => {
                     sendSafe(ws, { type: 'MOVE_ERROR', reason: 'Illegal move' });
                     return;
                 }
+
+                // Authoritative server-side anti-cheat telemetry record for this ply
+                const playerTele = room.fairPlayTelemetry && room.fairPlayTelemetry[player.color];
+                room.moveTelemetry.push({
+                    ply: plyBeforeMove + 1,
+                    color: player.color,
+                    from: move.from,
+                    to: move.to,
+                    promotion: move.promotion || null,
+                    san: move.san,
+                    fenBefore: fenBeforeMove,
+                    legalMoveCount: legalMoveCountBefore,
+                    thinkMs: Math.min(600000, serverThinkMs),
+                    isPremove: Boolean(message.isPremove),
+                    tabBlurBeforeMoveMs: playerTele ? (playerTele.pendingBlurMs || 0) : 0,
+                    blurCountBeforeMove: playerTele ? (playerTele.pendingBlurCount || 0) : 0,
+                    fenCopiedBeforeMove: playerTele ? Boolean(playerTele.pendingFenCopy) : false,
+                    timestamp: now
+                });
+                if (playerTele) {
+                    playerTele.pendingBlurMs = 0;
+                    playerTele.pendingBlurCount = 0;
+                    playerTele.pendingFenCopy = false;
+                }
+                room.lastMoveRecordedAt = now;
 
                 room.drawOfferFrom = null;
                 if (room.takebackOffer) {
@@ -3906,6 +5283,7 @@ server.on('connection', (ws, req) => {
                     const undone = room.chess.undo();
                     if (!undone) break;
                     actuallyUndone++;
+                    if (Array.isArray(room.moveTelemetry)) room.moveTelemetry.pop();
                     const incRec = room.moveIncHistory.pop();
                     if (incRec && incRec.incAddedMs > 0) {
                         if (incRec.color === 'w') room.whiteTimeMs = Math.max(1000, room.whiteTimeMs - incRec.incAddedMs);
@@ -4070,11 +5448,13 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
     await loadBounties();
     if (typeof social.init === 'function') await social.init();
     else if (typeof social.loadDb === 'function') await social.loadDb();
+    rehydrateFairPlayHoldsOnBoot();
 
     await detectChainAndContractVersion();
 
     httpServer.listen(PORT, '0.0.0.0', () => {
         console.log(`🚀 LitChess V3 Web App & Zero-Trust Oracle live at: http://localhost:${PORT}`);
+        console.log(`🛡️  Admin Console: authMode=${getEffectiveAdminAuthMode()} | customSecretPath=${ADMIN_CUSTOM_PATH_ACTIVE ? 'ENABLED' : 'DEFAULT (/admin)'}`);
 
         const SELF_URL = process.env.RENDER_EXTERNAL_URL;
         if (SELF_URL) {

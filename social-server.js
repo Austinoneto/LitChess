@@ -40,7 +40,11 @@ function createEmptyDb() {
         clubs: {},
         activityFeed: [],
         reports: [],
-        pendingClaims: []
+        pendingClaims: [],
+        fairPlayProfiles: {},
+        fairPlayAudits: [],
+        fairPlayFlags: [],
+        fairPlayHolds: []
     };
 }
 
@@ -112,7 +116,11 @@ function createSocialServer(deps) {
                 clubs: (parsed && parsed.clubs) || {},
                 activityFeed: Array.isArray(parsed?.activityFeed) ? parsed.activityFeed : [],
                 reports: Array.isArray(parsed?.reports) ? parsed.reports : [],
-                pendingClaims: Array.isArray(parsed?.pendingClaims) ? parsed.pendingClaims : []
+                pendingClaims: Array.isArray(parsed?.pendingClaims) ? parsed.pendingClaims : [],
+                fairPlayProfiles: (parsed && parsed.fairPlayProfiles && typeof parsed.fairPlayProfiles === 'object') ? parsed.fairPlayProfiles : {},
+                fairPlayAudits: Array.isArray(parsed?.fairPlayAudits) ? parsed.fairPlayAudits : [],
+                fairPlayFlags: Array.isArray(parsed?.fairPlayFlags) ? parsed.fairPlayFlags : [],
+                fairPlayHolds: Array.isArray(parsed?.fairPlayHolds) ? parsed.fairPlayHolds : []
             };
             for (const [w, u] of Object.entries(db.users)) {
                 if (u && u.username && !String(u.username).includes('...')) {
@@ -901,7 +909,426 @@ function createSocialServer(deps) {
             club: club ? { id: club.id, name: club.name, tag: club.tag } : null,
             note: myNote,
             privacy: u.privacy || { ...DEFAULT_PRIVACY },
+            fairPlay: getPublicFairPlaySummary(tw),
             createdAt: u.createdAt || null
+        };
+    }
+
+    // =========================================================================
+    // 6B. MULTI-GAME FAIR-PLAY & ANTI-CHEAT PERSISTENCE ENGINE
+    // =========================================================================
+    function ensureFairPlayProfile(wallet) {
+        const w = normalizeWallet(wallet);
+        if (!w) return null;
+        if (!db.fairPlayProfiles[w]) {
+            db.fairPlayProfiles[w] = {
+                wallet: w,
+                gamesAudited: 0,
+                decisionsCounted: 0,
+                avgAccuracy: 0,
+                avgAcpl: 0,
+                avgTop1Rate: 0,
+                totalTabBlurs: 0,
+                totalFenCopies: 0,
+                flaggedGamesCount: 0,
+                manualReportsAgainst: 0,
+                rollingRiskScore: 0,
+                status: 'clean', // 'clean' | 'watch' | 'flagged' | 'banned'
+                adminNote: '',
+                lastUpdated: Date.now()
+            };
+        }
+        return db.fairPlayProfiles[w];
+    }
+
+    function getFairPlayProfile(wallet) {
+        const w = normalizeWallet(wallet);
+        if (!w) return null;
+        return db.fairPlayProfiles[w] || null;
+    }
+
+    function getPublicFairPlaySummary(wallet) {
+        const p = getFairPlayProfile(wallet);
+        if (!p) {
+            return { status: 'clean', gamesAudited: 0, avgAccuracy: null };
+        }
+        return {
+            status: p.status === 'banned' ? 'banned' : (p.status === 'flagged' ? 'under_review' : 'clean'),
+            gamesAudited: p.gamesAudited || 0,
+            avgAccuracy: p.gamesAudited >= 3 ? Number((p.avgAccuracy || 0).toFixed(1)) : null
+        };
+    }
+
+    function isWalletFairPlayBanned(wallet) {
+        const p = getFairPlayProfile(wallet);
+        return Boolean(p && p.status === 'banned');
+    }
+
+    function isWalletFairPlayFlagged(wallet) {
+        const p = getFairPlayProfile(wallet);
+        return Boolean(p && (p.status === 'flagged' || p.status === 'banned'));
+    }
+
+    function updateWalletRollingFairPlay(wallet, sideStats) {
+        const p = ensureFairPlayProfile(wallet);
+        if (!p || !sideStats) return null;
+
+        const prevGames = p.gamesAudited || 0;
+        const prevDecisions = p.decisionsCounted || 0;
+        const newDecisions = Math.max(0, Number(sideStats.decisionsCounted || 0));
+
+        if (newDecisions > 0) {
+            const totalDec = prevDecisions + newDecisions;
+            p.avgAccuracy = Number((((p.avgAccuracy * prevDecisions) + (Number(sideStats.accuracy || 0) * newDecisions)) / totalDec).toFixed(2));
+            p.avgAcpl = Number((((p.avgAcpl * prevDecisions) + (Number(sideStats.acpl || 0) * newDecisions)) / totalDec).toFixed(2));
+            p.avgTop1Rate = Number((((p.avgTop1Rate * prevDecisions) + (Number(sideStats.top1Rate || 0) * newDecisions)) / totalDec).toFixed(2));
+            p.decisionsCounted = totalDec;
+        }
+
+        p.gamesAudited = prevGames + 1;
+        p.totalTabBlurs = (p.totalTabBlurs || 0) + Number(sideStats.tabBlurs || 0);
+        p.totalFenCopies = (p.totalFenCopies || 0) + Number(sideStats.midGameFenCopies || 0);
+
+        const gRisk = Math.max(0, Math.min(100, Number(sideStats.riskScore || 0)));
+        if (gRisk >= 60) {
+            p.flaggedGamesCount = (p.flaggedGamesCount || 0) + 1;
+        }
+
+        // Exponential moving average for rolling risk — prevents single-game false flags
+        if (prevGames === 0) {
+            p.rollingRiskScore = Math.round(gRisk * 0.65);
+        } else {
+            p.rollingRiskScore = Math.round((p.rollingRiskScore * 0.68) + (gRisk * 0.32));
+        }
+
+        // Multi-game evidence escalation rule (never auto-ban from 1 game; admin reviews 'flagged')
+        if (p.status !== 'banned') {
+            if (p.gamesAudited >= 3 && p.decisionsCounted >= 35 && (p.rollingRiskScore >= 72 || p.flaggedGamesCount >= 3)) {
+                p.status = 'flagged';
+            } else if (p.gamesAudited >= 2 && (p.rollingRiskScore >= 52 || p.flaggedGamesCount >= 2)) {
+                if (p.status === 'clean') p.status = 'watch';
+            }
+        }
+
+        p.lastUpdated = Date.now();
+        return p;
+    }
+
+    function recordFairPlayAudit(auditReport) {
+        if (!auditReport || !auditReport.matchId) return null;
+        const cleanId = String(auditReport.matchId).toLowerCase();
+
+        if (auditReport.whiteWallet && auditReport.white) {
+            updateWalletRollingFairPlay(auditReport.whiteWallet, auditReport.white);
+        }
+        if (auditReport.blackWallet && auditReport.black) {
+            updateWalletRollingFairPlay(auditReport.blackWallet, auditReport.black);
+        }
+
+        const entry = {
+            ...auditReport,
+            matchId: cleanId,
+            recordedAt: Date.now()
+        };
+
+        const idx = db.fairPlayAudits.findIndex(a => String(a.matchId).toLowerCase() === cleanId);
+        if (idx !== -1) db.fairPlayAudits[idx] = entry;
+        else db.fairPlayAudits.unshift(entry);
+        if (db.fairPlayAudits.length > 300) db.fairPlayAudits.length = 300;
+
+        // Attach summary accuracy to stored match history record if present
+        const mRec = db.matches.find(m => String(m.matchId).toLowerCase() === cleanId);
+        if (mRec) {
+            mRec.whiteAccuracy = auditReport.white ? auditReport.white.accuracy : null;
+            mRec.blackAccuracy = auditReport.black ? auditReport.black.accuracy : null;
+            mRec.fairPlayVerdict = auditReport.verdict || 'clean';
+        }
+
+        saveDb();
+        return entry;
+    }
+
+    function flagMatchForFairPlay(reporterWallet, matchId, suspectWallet, reason) {
+        const cleanReporter = normalizeWallet(reporterWallet) || 'anonymous';
+        const cleanSuspect = normalizeWallet(suspectWallet);
+        const cleanMatchId = String(matchId || '').toLowerCase();
+        if (!cleanMatchId) return null;
+
+        const duplicate = db.fairPlayFlags.find(
+            f => f.matchId === cleanMatchId && f.reporter === cleanReporter
+        );
+        if (duplicate) return { duplicate: true, flag: duplicate };
+
+        const flag = {
+            id: crypto.randomBytes(8).toString('hex'),
+            matchId: cleanMatchId,
+            reporter: cleanReporter,
+            suspect: cleanSuspect,
+            reason: String(reason || 'Suspected engine assistance').trim().slice(0, 240),
+            status: 'open', // 'open' | 'resolved_clean' | 'resolved_violation'
+            createdAt: Date.now()
+        };
+        db.fairPlayFlags.unshift(flag);
+        if (db.fairPlayFlags.length > 400) db.fairPlayFlags.length = 400;
+
+        if (cleanSuspect) {
+            const p = ensureFairPlayProfile(cleanSuspect);
+            p.manualReportsAgainst = (p.manualReportsAgainst || 0) + 1;
+            if (p.status === 'clean' && p.manualReportsAgainst >= 3 && p.rollingRiskScore >= 40) {
+                p.status = 'watch';
+            }
+            p.lastUpdated = Date.now();
+        }
+        saveDb();
+        return { duplicate: false, flag };
+    }
+
+    function setWalletFairPlayStatus(wallet, status, note = '') {
+        const allowed = ['clean', 'watch', 'flagged', 'banned'];
+        if (!allowed.includes(status)) return null;
+        const p = ensureFairPlayProfile(wallet);
+        if (!p) return null;
+        p.status = status;
+        if (note) p.adminNote = String(note).slice(0, 240);
+        if (status === 'clean') {
+            p.rollingRiskScore = Math.min(p.rollingRiskScore, 20);
+        }
+        p.lastUpdated = Date.now();
+        saveDb();
+        return p;
+    }
+
+    function resolveFairPlayFlag(matchId, resolutionStatus) {
+        const cleanId = String(matchId || '').toLowerCase();
+        let updated = 0;
+        for (const f of db.fairPlayFlags) {
+            if (f.matchId === cleanId && f.status === 'open') {
+                f.status = resolutionStatus;
+                f.resolvedAt = Date.now();
+                updated++;
+            }
+        }
+        if (updated > 0) saveDb();
+        return updated;
+    }
+
+    function upsertFairPlayHold(holdData) {
+        if (!holdData || !holdData.matchId) return null;
+        const cleanId = String(holdData.matchId).toLowerCase();
+        const serializable = {
+            matchId: String(holdData.matchId),
+            matchIdLower: cleanId,
+            winnerColor: holdData.winnerColor || null,
+            winnerWallet: normalizeWallet(holdData.winnerWallet) || holdData.winnerWallet || null,
+            cleanOpponentWallet: normalizeWallet(holdData.cleanOpponentWallet) || holdData.cleanOpponentWallet || null,
+            whiteWallet: normalizeWallet(holdData.whiteWallet) || null,
+            blackWallet: normalizeWallet(holdData.blackWallet) || null,
+            whiteUsername: String(holdData.whiteUsername || 'White').slice(0, 40),
+            blackUsername: String(holdData.blackUsername || 'Black').slice(0, 40),
+            wagerEth: Number(holdData.wagerEth || 0),
+            wagerWhiteWei: holdData.wagerWhiteWei ? String(holdData.wagerWhiteWei) : '0',
+            wagerBlackWei: holdData.wagerBlackWei ? String(holdData.wagerBlackWei) : '0',
+            fundedFromVault: Boolean(holdData.fundedFromVault),
+            cubeMultiplier: Number(holdData.cubeMultiplier || 1),
+            timeControlName: String(holdData.timeControlName || 'blitz'),
+            reason: String(holdData.reason || 'completed'),
+            pgn: String(holdData.pgn || ''),
+            initialFen: holdData.initialFen || null,
+            moveCount: Number(holdData.moveCount || 0),
+            auditReport: holdData.auditReport || null,
+            status: holdData.status || 'pending', // 'pending' | 'resolved'
+            resolutionAction: holdData.resolutionAction || null,
+            adminNote: String(holdData.adminNote || '').slice(0, 240),
+            createdAt: Number(holdData.createdAt || Date.now()),
+            resolvedAt: holdData.resolvedAt || null
+        };
+
+        const idx = db.fairPlayHolds.findIndex(h => String(h.matchId || '').toLowerCase() === cleanId);
+        if (idx !== -1) db.fairPlayHolds[idx] = { ...db.fairPlayHolds[idx], ...serializable };
+        else db.fairPlayHolds.unshift(serializable);
+
+        if (db.fairPlayHolds.length > 300) db.fairPlayHolds.length = 300;
+        saveDb();
+        return serializable;
+    }
+
+    function getPendingFairPlayHolds() {
+        return db.fairPlayHolds.filter(h => h && h.status === 'pending');
+    }
+
+    function getFairPlayHold(matchId) {
+        if (!matchId) return null;
+        const cleanId = String(matchId).toLowerCase();
+        return db.fairPlayHolds.find(h => String(h.matchId || '').toLowerCase() === cleanId) || null;
+    }
+
+    function markFairPlayHoldResolved(matchId, resolutionAction, adminNote = '') {
+        if (!matchId) return null;
+        const cleanId = String(matchId).toLowerCase();
+        const rec = db.fairPlayHolds.find(h => String(h.matchId || '').toLowerCase() === cleanId);
+        if (!rec) return null;
+        rec.status = 'resolved';
+        rec.resolutionAction = String(resolutionAction || 'resolved');
+        if (adminNote) rec.adminNote = String(adminNote).slice(0, 240);
+        rec.resolvedAt = Date.now();
+        saveDb();
+        return rec;
+    }
+
+    function enrichAuditForAdmin(a) {
+        if (!a) return null;
+        const cleanId = String(a.matchId || '').toLowerCase();
+        const mRec = db.matches.find(m => String(m.matchId || '').toLowerCase() === cleanId);
+        return {
+            ...a,
+            whiteName: a.whiteName || (mRec && mRec.whiteName) || (a.whiteWallet ? getDisplayName(a.whiteWallet) : 'White'),
+            blackName: a.blackName || (mRec && mRec.blackName) || (a.blackWallet ? getDisplayName(a.blackWallet) : 'Black'),
+            pgn: a.pgn || (mRec && mRec.pgn) || '',
+            initialFen: a.initialFen || null
+        };
+    }
+
+    function enrichProfileForAdmin(p) {
+        if (!p || !p.wallet) return null;
+        return {
+            ...p,
+            username: getDisplayName(p.wallet),
+            ratings: getRatingsObject(p.wallet),
+            presence: computePresence(p.wallet)
+        };
+    }
+
+    function lookupFairPlayWallet(rawQuery) {
+        const q = String(rawQuery || '').trim().toLowerCase();
+        if (!q) return null;
+
+        let targetWallet = normalizeWallet(q);
+        if (!targetWallet) {
+            if (usernameToAddress.has(q)) {
+                targetWallet = usernameToAddress.get(q);
+            } else {
+                for (const [w, u] of Object.entries(db.users)) {
+                    if (u && u.username && String(u.username).toLowerCase() === q) {
+                        targetWallet = w;
+                        break;
+                    }
+                }
+            }
+            if (!targetWallet) {
+                for (const [w, u] of Object.entries(db.users)) {
+                    if (u && u.username && String(u.username).toLowerCase().includes(q)) {
+                        targetWallet = w;
+                        break;
+                    }
+                }
+            }
+            if (!targetWallet) {
+                const profKey = Object.keys(db.fairPlayProfiles).find(w => w.startsWith(q));
+                if (profKey) targetWallet = profKey;
+            }
+        }
+        if (!targetWallet) return null;
+
+        const existingProfile = getFairPlayProfile(targetWallet);
+        const profileObj = existingProfile
+            ? enrichProfileForAdmin(existingProfile)
+            : {
+                wallet: targetWallet,
+                username: getDisplayName(targetWallet),
+                ratings: getRatingsObject(targetWallet),
+                presence: computePresence(targetWallet),
+                gamesAudited: 0,
+                decisionsCounted: 0,
+                avgAccuracy: 0,
+                avgAcpl: 0,
+                avgTop1Rate: 0,
+                totalTabBlurs: 0,
+                totalFenCopies: 0,
+                flaggedGamesCount: 0,
+                manualReportsAgainst: 0,
+                rollingRiskScore: 0,
+                status: 'clean',
+                adminNote: '',
+                lastUpdated: null
+            };
+
+        const audits = db.fairPlayAudits
+            .filter(a => a && (String(a.whiteWallet || '').toLowerCase() === targetWallet || String(a.blackWallet || '').toLowerCase() === targetWallet))
+            .slice(0, 15)
+            .map(enrichAuditForAdmin);
+
+        const flags = db.fairPlayFlags
+            .filter(f => f && (f.suspect === targetWallet || f.reporter === targetWallet))
+            .slice(0, 15);
+
+        return {
+            profile: profileObj,
+            audits,
+            flags
+        };
+    }
+
+    function getFairPlayReviewQueue() {
+        const allProfiles = Object.values(db.fairPlayProfiles).filter(Boolean);
+        const flaggedProfiles = allProfiles
+            .filter(p => p.status !== 'clean')
+            .sort((a, b) => {
+                const rank = { banned: 0, flagged: 1, watch: 2 };
+                return (rank[a.status] ?? 3) - (rank[b.status] ?? 3) || (b.rollingRiskScore || 0) - (a.rollingRiskScore || 0);
+            })
+            .slice(0, 80)
+            .map(enrichProfileForAdmin);
+
+        const openFlags = db.fairPlayFlags
+            .filter(f => f && f.status === 'open')
+            .slice(0, 60)
+            .map(f => {
+                const cleanId = String(f.matchId || '').toLowerCase();
+                const audit = db.fairPlayAudits.find(a => String(a.matchId || '').toLowerCase() === cleanId);
+                const mRec = db.matches.find(m => String(m.matchId || '').toLowerCase() === cleanId);
+                const suspectProfile = f.suspect ? getFairPlayProfile(f.suspect) : null;
+                return {
+                    ...f,
+                    reporterName: f.reporter && f.reporter !== 'anonymous' ? getDisplayName(f.reporter) : 'Anonymous',
+                    suspectName: f.suspect ? getDisplayName(f.suspect) : 'Unknown',
+                    suspectStatus: suspectProfile ? suspectProfile.status : 'clean',
+                    auditReport: audit ? enrichAuditForAdmin(audit) : null,
+                    pgn: (audit && audit.pgn) || (mRec && mRec.pgn) || '',
+                    initialFen: (audit && audit.initialFen) || null,
+                    whiteName: (audit && audit.whiteName) || (mRec && mRec.whiteName) || 'White',
+                    blackName: (audit && audit.blackName) || (mRec && mRec.blackName) || 'Black'
+                };
+            });
+
+        const recentHighRiskAudits = db.fairPlayAudits
+            .filter(a => a && ((a.white && a.white.riskScore >= 45) || (a.black && a.black.riskScore >= 45) || a.heldForReview))
+            .slice(0, 60)
+            .map(enrichAuditForAdmin);
+
+        const recentAudits = db.fairPlayAudits
+            .slice(0, 40)
+            .map(enrichAuditForAdmin);
+
+        const resolvedHolds = db.fairPlayHolds
+            .filter(h => h && h.status === 'resolved')
+            .slice(0, 30);
+
+        const pendingCount = db.fairPlayHolds.filter(h => h && h.status === 'pending').length;
+
+        return {
+            openFlags,
+            flaggedProfiles,
+            recentHighRiskAudits,
+            recentAudits,
+            resolvedHolds,
+            stats: {
+                pendingHoldsCount: pendingCount,
+                openFlagsCount: openFlags.length,
+                bannedCount: allProfiles.filter(p => p.status === 'banned').length,
+                flaggedCount: allProfiles.filter(p => p.status === 'flagged').length,
+                watchCount: allProfiles.filter(p => p.status === 'watch').length,
+                totalAuditsCount: db.fairPlayAudits.length
+            }
         };
     }
 
@@ -1999,7 +2426,21 @@ function createSocialServer(deps) {
         recordMatchCompleted,
         emitActivityEvent,
         getDisplayName,
-        computePresence
+        computePresence,
+        recordFairPlayAudit,
+        flagMatchForFairPlay,
+        getFairPlayProfile,
+        getPublicFairPlaySummary,
+        isWalletFairPlayBanned,
+        isWalletFairPlayFlagged,
+        setWalletFairPlayStatus,
+        resolveFairPlayFlag,
+        getFairPlayReviewQueue,
+        upsertFairPlayHold,
+        getPendingFairPlayHolds,
+        getFairPlayHold,
+        markFairPlayHoldResolved,
+        lookupFairPlayWallet
     };
 }
 

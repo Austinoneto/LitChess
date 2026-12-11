@@ -1,0 +1,1762 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LitChess — Fair-Play &amp; Anti-Cheat Admin Console</title>
+    <style>
+        :root {
+            --bg-deep: #07080c;
+            --bg-panel: #13161f;
+            --bg-elevated: #1b1f2c;
+            --border: #282e42;
+            --primary: #3b82f6;
+            --emerald: #10b981;
+            --amber: #f59e0b;
+            --crimson: #ef4444;
+            --text: #f1f5f9;
+            --muted: #94a3b8;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }
+        body {
+            background: var(--bg-deep);
+            background-image: radial-gradient(circle at 50% 0%, rgba(52, 93, 157, 0.16), transparent 60%);
+            color: var(--text);
+            min-height: 100vh;
+            padding: 18px 20px 42px 20px;
+        }
+        .hidden { display: none !important; }
+        .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+
+        /* Toast */
+        #toast-wrap {
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            z-index: 9999;
+            max-width: 380px;
+        }
+        .toast {
+            background: rgba(19, 22, 31, 0.97);
+            border: 1px solid var(--border);
+            border-left: 4px solid var(--primary);
+            padding: 11px 14px;
+            border-radius: 8px;
+            font-size: 12.5px;
+            box-shadow: 0 12px 30px rgba(0,0,0,0.75);
+        }
+        .toast.ok { border-left-color: var(--emerald); }
+        .toast.err { border-left-color: var(--crimson); }
+        .toast.warn { border-left-color: var(--amber); }
+
+        /* Auth Gate */
+        .auth-shell {
+            min-height: calc(100vh - 70px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .auth-card {
+            width: 100%;
+            max-width: 440px;
+            background: var(--bg-panel);
+            border: 1px solid #3c4663;
+            border-radius: 14px;
+            padding: 28px;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.85);
+        }
+        .auth-card h1 { font-size: 21px; margin-bottom: 6px; }
+        .auth-card p { font-size: 13px; color: var(--muted); line-height: 1.5; margin-bottom: 18px; }
+        .auth-error {
+            background: rgba(239, 68, 68, 0.14);
+            border: 1px solid var(--crimson);
+            color: #fca5a5;
+            border-radius: 8px;
+            padding: 9px 11px;
+            font-size: 12px;
+            margin-bottom: 12px;
+        }
+
+        /* Inputs & Buttons */
+        input, select, textarea {
+            width: 100%;
+            background: #0b0d13;
+            color: var(--text);
+            border: 1px solid var(--border);
+            border-radius: 7px;
+            padding: 9px 11px;
+            font-size: 13px;
+            outline: none;
+        }
+        input:focus, select:focus { border-color: #60a5fa; }
+        label { display: block; font-size: 11.5px; font-weight: 700; color: var(--muted); margin-bottom: 5px; }
+        button {
+            border: none;
+            border-radius: 7px;
+            padding: 8px 13px;
+            font-size: 12.5px;
+            font-weight: 700;
+            cursor: pointer;
+            color: #fff;
+            background: #345d9d;
+            transition: background 0.15s, transform 0.08s;
+        }
+        button:hover { background: #4872b4; }
+        button:active { transform: scale(0.98); }
+        button:disabled { opacity: 0.55; cursor: not-allowed; }
+        .btn-green { background: #10b981; color: #051810; }
+        .btn-green:hover { background: #34d399; }
+        .btn-amber { background: #d97706; color: #fff; }
+        .btn-amber:hover { background: #f59e0b; }
+        .btn-red { background: #dc2626; color: #fff; }
+        .btn-red:hover { background: #ef4444; }
+        .btn-ghost { background: var(--bg-elevated); border: 1px solid var(--border); color: #cbd5e1; }
+        .btn-ghost:hover { border-color: #60a5fa; color: #fff; background: #232a3e; }
+        .btn-sm { padding: 6px 10px; font-size: 11.5px; }
+
+        /* Dashboard Layout */
+        .dash-shell { max-width: 1260px; margin: 0 auto; }
+        .top-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 12px;
+            background: var(--bg-panel);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 14px 18px;
+            margin-bottom: 16px;
+        }
+        .brand-row { display: flex; flex-direction: column; gap: 4px; }
+        .brand-row h1 { font-size: 19px; letter-spacing: 0.4px; }
+        .meta-strip { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--muted); }
+        .meta-strip strong { color: #cbd5e1; }
+        .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+        .auto-ref-lbl {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 12px;
+            color: var(--muted);
+            margin: 0 4px 0 0;
+            cursor: pointer;
+        }
+        .auto-ref-lbl input { width: auto; }
+
+        /* KPI Strip */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 12px;
+            margin-bottom: 16px;
+        }
+        .kpi-card {
+            background: var(--bg-panel);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            padding: 13px 15px;
+        }
+        .kpi-card small { display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.5px; }
+        .kpi-card strong { font-size: 24px; font-weight: 900; }
+        .kpi-red strong { color: #f87171; }
+        .kpi-amber strong { color: #fbbf24; }
+        .kpi-blue strong { color: #60a5fa; }
+        .kpi-green strong { color: #34d399; }
+
+        /* Tabs */
+        .tabs-bar {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-bottom: 16px;
+        }
+        .tab-btn {
+            background: var(--bg-panel);
+            border: 1px solid var(--border);
+            color: var(--muted);
+            padding: 9px 14px;
+            font-size: 12.5px;
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+        }
+        .tab-btn.active {
+            background: #233863;
+            border-color: #60a5fa;
+            color: #fff;
+        }
+        .pill-count {
+            background: rgba(255,255,255,0.12);
+            color: #fff;
+            border-radius: 999px;
+            padding: 1px 7px;
+            font-size: 10.5px;
+            font-weight: 800;
+        }
+        .pill-count.hot { background: var(--crimson); }
+
+        /* Cards & Badges */
+        .panel-box {
+            background: var(--bg-panel);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 16px;
+        }
+        .section-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin-bottom: 14px;
+        }
+        .section-head h2 { font-size: 15.5px; }
+        .empty-state {
+            text-align: center;
+            padding: 36px 16px;
+            color: var(--muted);
+            font-size: 13px;
+            background: #0b0d13;
+            border: 1px dashed var(--border);
+            border-radius: 10px;
+        }
+        .item-list { display: flex; flex-direction: column; gap: 12px; }
+        .case-card {
+            background: #0b0e16;
+            border: 1px solid #2b354f;
+            border-left: 4px solid var(--primary);
+            border-radius: 10px;
+            padding: 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .case-card.sev-high { border-left-color: var(--crimson); }
+        .case-card.sev-med { border-left-color: var(--amber); }
+        .case-card.sev-clean { border-left-color: var(--emerald); }
+        .case-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        .case-title { font-size: 14px; font-weight: 800; color: #fff; }
+        .case-meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 10.5px;
+            font-weight: 800;
+            letter-spacing: 0.3px;
+            white-space: nowrap;
+        }
+        .badge-red { background: rgba(239,68,68,0.18); border: 1px solid #ef4444; color: #fca5a5; }
+        .badge-amber { background: rgba(245,158,11,0.18); border: 1px solid #f59e0b; color: #fde68a; }
+        .badge-green { background: rgba(16,185,129,0.16); border: 1px solid #10b981; color: #6ee7b7; }
+        .badge-blue { background: rgba(59,130,246,0.18); border: 1px solid #60a5fa; color: #bfdbfe; }
+        .badge-muted { background: rgba(148,163,184,0.14); border: 1px solid #475569; color: #cbd5e1; }
+
+        .forensic-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+        }
+        .side-metric-box {
+            background: #121622;
+            border: 1px solid #242d44;
+            border-radius: 8px;
+            padding: 10px 12px;
+        }
+        .side-metric-box.winner-box { border-color: rgba(245, 158, 11, 0.55); }
+        .side-metric-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 12px;
+            font-weight: 800;
+            margin-bottom: 6px;
+        }
+        .metric-pills {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+            font-size: 11px;
+            color: #cbd5e1;
+        }
+        .metric-chip {
+            background: #080a10;
+            border: 1px solid #1f273b;
+            border-radius: 5px;
+            padding: 3px 7px;
+        }
+        .reasons-list {
+            margin-top: 7px;
+            padding-left: 16px;
+            font-size: 11.5px;
+            color: #fca5a5;
+            line-height: 1.45;
+        }
+
+        .action-bar {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            align-items: center;
+            padding-top: 6px;
+            border-top: 1px solid #1e2538;
+        }
+        .note-inline {
+            flex: 1 1 200px;
+            min-width: 180px;
+            padding: 6px 10px;
+            font-size: 12px;
+        }
+
+        /* Wallet Search Box */
+        .wallet-search-row {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 14px;
+        }
+        .wallet-search-row input { flex: 1; }
+        .lookup-result-box {
+            background: #0b0e16;
+            border: 1.5px solid #3b82f6;
+            border-radius: 10px;
+            padding: 14px;
+            margin-bottom: 16px;
+        }
+
+        /* Tables */
+        .table-wrap { overflow-x: auto; }
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+        }
+        th, td {
+            text-align: left;
+            padding: 9px 10px;
+            border-bottom: 1px solid #1e2538;
+            vertical-align: middle;
+        }
+        th {
+            color: var(--muted);
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
+            background: #0b0e16;
+        }
+        tr:hover td { background: rgba(59, 130, 246, 0.05); }
+
+        /* Replay Modal */
+        .modal-backdrop {
+            position: fixed;
+            inset: 0;
+            background: rgba(5, 6, 10, 0.84);
+            backdrop-filter: blur(6px);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            z-index: 8000;
+        }
+        .modal-card {
+            background: var(--bg-panel);
+            border: 1px solid #3c4663;
+            border-radius: 14px;
+            padding: 20px;
+            width: 100%;
+            max-width: 860px;
+            max-height: 92vh;
+            overflow-y: auto;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.9);
+        }
+        .replay-layout {
+            display: grid;
+            grid-template-columns: 330px 1fr;
+            gap: 16px;
+            margin-top: 12px;
+        }
+        .replay-board {
+            display: grid;
+            grid-template-columns: repeat(8, 1fr);
+            grid-template-rows: repeat(8, 1fr);
+            width: 320px;
+            height: 320px;
+            border-radius: 6px;
+            overflow: hidden;
+            border: 1.5px solid #3c4663;
+            user-select: none;
+        }
+        .sq {
+            position: relative;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .sq-light { background: #e2e8f0; color: #345d9d; }
+        .sq-dark { background: #8fa9d4; color: #e2e8f0; }
+        .sq-hl-from { background: rgba(250, 204, 21, 0.7) !important; }
+        .sq-hl-to { background: rgba(245, 158, 11, 0.85) !important; }
+        .sq-check { background-image: radial-gradient(circle, rgba(239,68,68,0.95) 0%, rgba(185,28,28,0.65) 62%, transparent 100%) !important; }
+        .sq img { width: 92%; height: 92%; object-fit: contain; pointer-events: none; }
+        .coord-r { position: absolute; top: 1px; left: 2px; font-size: 8px; font-weight: 800; opacity: 0.72; }
+        .coord-f { position: absolute; bottom: 1px; right: 2px; font-size: 8px; font-weight: 800; opacity: 0.72; }
+        .nav-row {
+            display: grid;
+            grid-template-columns: repeat(5, 1fr);
+            gap: 5px;
+            margin-top: 8px;
+            width: 320px;
+        }
+        .moves-box {
+            background: #0b0d13;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 10px;
+            max-height: 220px;
+            overflow-y: auto;
+            display: grid;
+            grid-template-columns: 32px 1fr 1fr;
+            gap: 3px;
+            font-size: 12px;
+            align-content: start;
+        }
+        .mv-num { color: #64748b; text-align: center; padding: 3px 0; font-weight: 700; }
+        .mv-cell { padding: 3px 6px; border-radius: 4px; cursor: pointer; font-family: monospace; }
+        .mv-cell:hover { background: var(--bg-elevated); }
+        .mv-cell.active { background: #345d9d; color: #fff; font-weight: 800; }
+
+        @media (max-width: 900px) {
+            .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+            .forensic-grid { grid-template-columns: 1fr; }
+            .replay-layout { grid-template-columns: 1fr; }
+            .replay-board, .nav-row { margin: 0 auto; width: min(320px, 100%); height: auto; aspect-ratio: 1; }
+            .nav-row { height: auto; aspect-ratio: auto; }
+        }
+    </style>
+</head>
+<body>
+    <div id="toast-wrap" aria-live="polite"></div>
+
+    <!-- ==================== ADMIN LOGIN GATE ==================== -->
+    <div id="auth-shell" class="auth-shell">
+        <div class="auth-card">
+            <h1>🛡️ LitChess Fair-Play Admin</h1>
+            <p id="auth-subtitle">Authenticate with your LitChess contract deployer/owner wallet to inspect held payouts, flags, forensic audits, and wallet bans.</p>
+            <div id="auth-mode-badge-wrap" style="margin-bottom:14px; display:flex; gap:6px; flex-wrap:wrap;"></div>
+            <div id="auth-error" class="auth-error hidden"></div>
+
+            <!-- 2FA Key Input (shown when mode=2fa) OR Secondary Key Input (shown when mode=either/key) -->
+            <div id="key-section-2fa" class="hidden" style="margin-bottom:12px;">
+                <label for="admin-key-2fa-input">Factor 1: Admin Secret Key (<code>FAIRPLAY_ADMIN_KEY</code>)</label>
+                <div style="display:flex; gap:6px;">
+                    <input type="password" id="admin-key-2fa-input" placeholder="Enter FAIRPLAY_ADMIN_KEY..." autocomplete="off">
+                    <button type="button" id="btn-toggle-2fa-vis" class="btn-ghost" title="Show/Hide Key">👁️</button>
+                </div>
+            </div>
+
+            <!-- Primary Owner-Wallet Sign-In Section -->
+            <div id="wallet-login-section" style="margin-bottom:14px;">
+                <button type="button" id="btn-wallet-login" class="btn-green" style="width:100%; padding:12px; font-size:13.5px;">🦊 Sign In With Owner Wallet</button>
+                <div style="font-size:11px; color:var(--muted); margin-top:6px; text-align:center;">
+                    Off-chain EIP-4361 signature only — zero gas fee, 2-hour IP-bound session.
+                </div>
+            </div>
+
+            <!-- Fallback Admin Key Login Section (mode=either or key) -->
+            <div id="key-login-section" class="hidden">
+                <div id="auth-divider" style="display:flex; align-items:center; gap:8px; margin:14px 0 12px 0; color:#64748b; font-size:11px;">
+                    <span style="flex:1; height:1px; background:#282e42;"></span>
+                    <span>OR ADMIN SECRET KEY</span>
+                    <span style="flex:1; height:1px; background:#282e42;"></span>
+                </div>
+                <label for="admin-key-input">Admin Secret Key</label>
+                <div style="display:flex; gap:6px; margin-bottom:10px;">
+                    <input type="password" id="admin-key-input" placeholder="Enter FAIRPLAY_ADMIN_KEY..." autocomplete="off">
+                    <button type="button" id="btn-toggle-key-vis" class="btn-ghost" title="Show/Hide Key">👁️</button>
+                </div>
+                <button type="button" id="btn-admin-login" class="btn-ghost" style="width:100%; padding:10px;">🔑 Unlock With Admin Key</button>
+            </div>
+
+            <div style="margin-top:16px; text-align:center;">
+                <a href="/" style="color:#93c5fd; font-size:12px; text-decoration:none;">← Return to LitChess Arena</a>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== WALLET PICKER MODAL (MULTI-WALLET EIP-6963) ==================== -->
+    <div id="wallet-picker-modal" class="modal-backdrop hidden" style="z-index:9000;">
+        <div class="modal-card" style="max-width:360px;">
+            <h2 style="font-size:15px; margin-bottom:12px; text-align:center;">Select Deployer Web3 Wallet</h2>
+            <div id="wallet-picker-list" style="display:flex; flex-direction:column; gap:8px; margin-bottom:12px;"></div>
+            <button type="button" id="btn-wallet-picker-cancel" class="btn-ghost" style="width:100%;">Cancel</button>
+        </div>
+    </div>
+
+    <!-- ==================== MAIN ADMIN CONSOLE ==================== -->
+    <div id="dash-shell" class="dash-shell hidden">
+        <header class="top-header">
+            <div class="brand-row">
+                <h1>🛡️ LitChess Fair-Play &amp; Dispute Console</h1>
+                <div class="meta-strip">
+                    <span>Oracle: <strong id="meta-oracle" class="mono">—</strong></span>
+                    <span>• Owner: <strong id="meta-owner" class="mono">—</strong></span>
+                    <span>• Contract: <strong id="meta-contract" class="mono">—</strong></span>
+                    <span>• <span id="meta-v2" class="badge badge-blue">V2</span></span>
+                    <span>• <span id="meta-auth-pill" class="badge badge-green">🦊 Wallet</span></span>
+                    <span>• <span id="meta-path-pill" class="badge badge-muted">Path</span></span>
+                    <span>• Last sync: <strong id="meta-sync">—</strong></span>
+                </div>
+            </div>
+            <div class="top-actions">
+                <label class="auto-ref-lbl">
+                    <input type="checkbox" id="chk-auto-refresh" checked> Auto-refresh (30s)
+                </label>
+                <button type="button" id="btn-refresh" class="btn-ghost">🔄 Refresh</button>
+                <a href="/" style="text-decoration:none;"><button type="button" class="btn-ghost">♟️ Arena</button></a>
+                <button type="button" id="btn-logout" class="btn-red">🔒 Lock</button>
+            </div>
+        </header>
+
+        <!-- KPI Summary -->
+        <div class="kpi-grid">
+            <div class="kpi-card kpi-red">
+                <small>🚨 Held Payouts</small>
+                <strong id="kpi-holds">0</strong>
+            </div>
+            <div class="kpi-card kpi-amber">
+                <small>🚩 Open Flags</small>
+                <strong id="kpi-flags">0</strong>
+            </div>
+            <div class="kpi-card kpi-red">
+                <small>🚫 Banned Wallets</small>
+                <strong id="kpi-banned">0</strong>
+            </div>
+            <div class="kpi-card kpi-amber">
+                <small>⚠️ Flagged / Watch</small>
+                <strong id="kpi-watch">0</strong>
+            </div>
+            <div class="kpi-card kpi-blue">
+                <small>📊 Audited Games</small>
+                <strong id="kpi-audits">0</strong>
+            </div>
+        </div>
+
+        <!-- Tabs -->
+        <nav class="tabs-bar">
+            <button type="button" class="tab-btn active" data-tab="holds">
+                🚨 Held Payouts <span id="tab-cnt-holds" class="pill-count">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="flags">
+                🚩 Opponent Flags <span id="tab-cnt-flags" class="pill-count">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="wallets">
+                🛡️ Wallets &amp; Bans <span id="tab-cnt-wallets" class="pill-count">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="audits">
+                📊 Forensic Audits <span id="tab-cnt-audits" class="pill-count">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="history">
+                📜 Resolution Log <span id="tab-cnt-history" class="pill-count">0</span>
+            </button>
+        </nav>
+
+        <!-- PANE 1: HELD PAYOUTS -->
+        <section id="pane-holds" class="panel-box">
+            <div class="section-head">
+                <h2>🚨 Pending Fair-Play Payout Holds (Restart-Proof)</h2>
+                <small style="color:var(--muted);">Held staked matches remain safely locked in escrow until you approve, refund, or forfeit.</small>
+            </div>
+            <div id="holds-list" class="item-list"></div>
+        </section>
+
+        <!-- PANE 2: OPPONENT FLAGS -->
+        <section id="pane-flags" class="panel-box hidden">
+            <div class="section-head">
+                <h2>🚩 Open Player-Submitted Fair-Play Flags</h2>
+                <small style="color:var(--muted);">Submitted via the post-game 🚩 Flag Fair-Play button.</small>
+            </div>
+            <div id="flags-list" class="item-list"></div>
+        </section>
+
+        <!-- PANE 3: WALLETS & BANS -->
+        <section id="pane-wallets" class="panel-box hidden">
+            <div class="section-head">
+                <h2>🛡️ Wallet Status Manager (Ban / Unban / Inspect Any Address)</h2>
+                <small style="color:var(--muted);">Look up any wallet or username to inspect multi-game telemetry or unban.</small>
+            </div>
+
+            <div class="wallet-search-row">
+                <input type="text" id="wallet-lookup-input" placeholder="Paste 0x wallet address or username (e.g. satoshi_gm)..." autocomplete="off">
+                <button type="button" id="btn-wallet-lookup">🔎 Look Up Wallet</button>
+            </div>
+
+            <div id="wallet-lookup-result" class="lookup-result-box hidden"></div>
+
+            <h3 style="font-size:13.5px; margin:10px 0 10px 0; color:#cbd5e1;">Flagged, Watchlist &amp; Banned Wallets</h3>
+            <div id="wallets-table-wrap" class="table-wrap"></div>
+        </section>
+
+        <!-- PANE 4: FORENSIC AUDITS -->
+        <section id="pane-audits" class="panel-box hidden">
+            <div class="section-head">
+                <h2>📊 Post-Game Engine &amp; Telemetry Audits</h2>
+                <div style="display:flex; gap:6px;">
+                    <button type="button" id="btn-audit-filter-high" class="btn-sm">⚠️ High-Risk Only</button>
+                    <button type="button" id="btn-audit-filter-all" class="btn-ghost btn-sm">All Recent (40)</button>
+                </div>
+            </div>
+            <div id="audits-table-wrap" class="table-wrap"></div>
+        </section>
+
+        <!-- PANE 5: RESOLUTION HISTORY -->
+        <section id="pane-history" class="panel-box hidden">
+            <div class="section-head">
+                <h2>📜 Resolved Hold Audit Trail</h2>
+                <small style="color:var(--muted);">Persisted record of past admin dispute resolutions.</small>
+            </div>
+            <div id="history-table-wrap" class="table-wrap"></div>
+        </section>
+    </div>
+
+    <!-- ==================== FORENSIC BOARD REPLAY MODAL ==================== -->
+    <div id="replay-modal" class="modal-backdrop hidden">
+        <div class="modal-card">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
+                <div>
+                    <h2 id="rp-title" style="font-size:16px;">🔍 Match Forensic Replay</h2>
+                    <div id="rp-sub" style="font-size:12px; color:var(--muted); margin-top:3px;"></div>
+                </div>
+                <button type="button" id="btn-close-replay" class="btn-ghost btn-sm">✕ Close</button>
+            </div>
+
+            <div class="replay-layout">
+                <div>
+                    <div id="rp-board" class="replay-board"></div>
+                    <div class="nav-row">
+                        <button type="button" id="rp-first" class="btn-ghost btn-sm" title="Start">|&lt;</button>
+                        <button type="button" id="rp-prev" class="btn-ghost btn-sm" title="Previous">&lt;</button>
+                        <button type="button" id="rp-next" class="btn-ghost btn-sm" title="Next">&gt;</button>
+                        <button type="button" id="rp-last" class="btn-ghost btn-sm" title="End">&gt;|</button>
+                        <button type="button" id="rp-flip" class="btn-ghost btn-sm" title="Flip Board">🔄</button>
+                    </div>
+                </div>
+                <div style="display:flex; flex-direction:column; gap:10px; min-width:0;">
+                    <div id="rp-forensics"></div>
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <strong style="font-size:12.5px;">Move Log (Use ← / → keys)</strong>
+                        <button type="button" id="rp-copy-pgn" class="btn-ghost btn-sm">📋 Copy PGN</button>
+                    </div>
+                    <div id="rp-moves" class="moves-box"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+    <script>
+    (function () {
+        const SESSION_KEY_STORAGE = 'litchess_admin_key';
+        const SESSION_TOKEN_STORAGE = 'litchess_admin_token';
+        let adminKey = sessionStorage.getItem(SESSION_KEY_STORAGE) || '';
+        let adminToken = sessionStorage.getItem(SESSION_TOKEN_STORAGE) || '';
+        let serverAuthInfo = { authMode: 'either', walletEnabled: true, keyEnabled: true, require2fa: false, customPathActive: false };
+        let stateData = null;
+
+        // EIP-6963 Universal EVM Wallet Discovery
+        const discoveredWallets = new Map();
+        window.addEventListener('eip6963:announceProvider', (ev) => {
+            const d = ev && ev.detail;
+            if (!d || !d.provider || !d.info) return;
+            const k = d.info.rdns || d.info.uuid || d.info.name;
+            if (k) discoveredWallets.set(k, d);
+        });
+        try { window.dispatchEvent(new Event('eip6963:requestProvider')); } catch (_) {}
+
+        function listAvailableWallets() {
+            try { window.dispatchEvent(new Event('eip6963:requestProvider')); } catch (_) {}
+            const list = [];
+            const seen = new Set();
+            discoveredWallets.forEach((d) => {
+                if (d && d.provider && !seen.has(d.provider)) {
+                    seen.add(d.provider);
+                    list.push({ name: d.info.name || 'Web3 Wallet', icon: d.info.icon || '', provider: d.provider });
+                }
+            });
+            if (window.ethereum) {
+                if (Array.isArray(window.ethereum.providers) && window.ethereum.providers.length > 0) {
+                    window.ethereum.providers.forEach((p) => {
+                        if (p && !seen.has(p)) {
+                            seen.add(p);
+                            let nm = 'EVM Wallet';
+                            if (p.isMetaMask) nm = 'MetaMask';
+                            else if (p.isRabby) nm = 'Rabby Wallet';
+                            else if (p.isCoinbaseWallet) nm = 'Coinbase Wallet';
+                            else if (p.isOKExWallet || p.isOkxWallet) nm = 'OKX Wallet';
+                            else if (p.isTrust || p.isTrustWallet) nm = 'Trust Wallet';
+                            else if (p.isBitKeep || p.isBitget) nm = 'Bitget Wallet';
+                            else if (p.isPhantom) nm = 'Phantom';
+                            list.push({ name: nm, icon: '', provider: p });
+                        }
+                    });
+                } else if (!seen.has(window.ethereum)) {
+                    seen.add(window.ethereum);
+                    list.push({ name: 'Browser Web3 Wallet', icon: '', provider: window.ethereum });
+                }
+            }
+            return list;
+        }
+
+        function pickWalletProvider(wallets) {
+            return new Promise((resolve) => {
+                const modal = $('wallet-picker-modal');
+                const listEl = $('wallet-picker-list');
+                listEl.innerHTML = '';
+                wallets.forEach((w) => {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'btn-ghost';
+                    btn.style.cssText = 'display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;justify-content:flex-start;';
+                    btn.innerHTML = (w.icon ? `<img src="${esc(w.icon)}" alt="" style="width:22px;height:22px;border-radius:5px;">` : '<span>🦊</span>') + `<span>${esc(w.name)}</span>`;
+                    btn.onclick = () => { modal.classList.add('hidden'); resolve(w); };
+                    listEl.appendChild(btn);
+                });
+                $('btn-wallet-picker-cancel').onclick = () => { modal.classList.add('hidden'); resolve(null); };
+                modal.onclick = (e) => { if (e.target === modal) { modal.classList.add('hidden'); resolve(null); } };
+                modal.classList.remove('hidden');
+            });
+        }
+
+        function utf8ToHex(str) {
+            const bytes = new TextEncoder().encode(str);
+            return '0x' + Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+
+        function buildAuthHeaders(extra = {}) {
+            const h = { ...extra };
+            if (adminToken) h['Authorization'] = 'Bearer ' + adminToken;
+            else if (adminKey) h['x-admin-key'] = adminKey;
+            return h;
+        }
+
+        function hasActiveCredentials() {
+            return Boolean(adminToken || adminKey);
+        }
+
+        function clearStoredCredentials() {
+            sessionStorage.removeItem(SESSION_KEY_STORAGE);
+            sessionStorage.removeItem(SESSION_TOKEN_STORAGE);
+            adminKey = '';
+            adminToken = '';
+        }
+        let activeTab = 'holds';
+        let auditFilterMode = 'high'; // 'high' | 'all'
+        let autoRefreshTimer = null;
+
+        // Replay modal state
+        let rpMoves = [];
+        let rpInitialFen = null;
+        let rpIndex = -1;
+        let rpOrientation = 'w';
+        let rpPgn = '';
+
+        const $ = (id) => document.getElementById(id);
+
+        function esc(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function shortAddr(addr) {
+            if (!addr || addr.length < 12) return addr || '—';
+            return addr.slice(0, 6) + '…' + addr.slice(-4);
+        }
+
+        function fmtTime(ts) {
+            if (!ts) return '—';
+            try { return new Date(Number(ts)).toLocaleString(); } catch (_) { return '—'; }
+        }
+
+        function fmtNum(v, digits = 1, suffix = '') {
+            if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+            return Number(v).toFixed(digits) + suffix;
+        }
+
+        function showToast(msg, kind = 'info') {
+            const el = document.createElement('div');
+            el.className = 'toast ' + kind;
+            el.textContent = msg;
+            $('toast-wrap').appendChild(el);
+            setTimeout(() => {
+                el.style.opacity = '0';
+                el.style.transition = 'opacity 0.25s';
+                setTimeout(() => el.remove(), 260);
+            }, 4200);
+        }
+
+        function statusBadgeHtml(status) {
+            const s = String(status || 'clean').toLowerCase();
+            if (s === 'banned' || s === 'high_risk') return `<span class="badge badge-red">🚫 ${esc(s.toUpperCase())}</span>`;
+            if (s === 'flagged' || s === 'elevated') return `<span class="badge badge-amber">⚠️ ${esc(s.toUpperCase())}</span>`;
+            if (s === 'watch') return `<span class="badge badge-blue">👀 WATCH</span>`;
+            return `<span class="badge badge-green">✅ ${esc(s.toUpperCase())}</span>`;
+        }
+
+        async function apiGet(path) {
+            const res = await fetch(path, {
+                method: 'GET',
+                headers: buildAuthHeaders(),
+                cache: 'no-store'
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const err = new Error(data.error || `HTTP ${res.status}`);
+                err.status = res.status;
+                err.retryAfterSec = data.retryAfterSec || Number(res.headers.get('Retry-After') || 0);
+                throw err;
+            }
+            return data;
+        }
+
+        async function apiResolve(payload) {
+            const res = await fetch('/api/admin/fairplay/resolve', {
+                method: 'POST',
+                headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                const err = new Error(data.error || `HTTP ${res.status}`);
+                err.status = res.status;
+                throw err;
+            }
+            return data;
+        }
+
+        function showAuthError(msg) {
+            $('auth-error').textContent = msg;
+            $('auth-error').classList.remove('hidden');
+        }
+
+        async function fetchAuthModeConfig() {
+            try {
+                const res = await fetch('/api/admin/auth/mode', { cache: 'no-store' });
+                const info = await res.json().catch(() => ({}));
+                if (res.status === 429) {
+                    showAuthError(`🔒 IP temporarily locked due to repeated failed attempts. Retry in ${info.retryAfterSec || 60}s.`);
+                    return;
+                }
+                if (res.ok && info && info.authMode) {
+                    serverAuthInfo = info;
+                }
+            } catch (_) {}
+            renderAuthGateMode();
+        }
+
+        function renderAuthGateMode() {
+            const m = serverAuthInfo.authMode || 'either';
+            const badges = [];
+            if (m === '2fa') badges.push('<span class="badge badge-green">🔐 2FA Enforced (Wallet + Key)</span>');
+            else if (m === 'wallet') badges.push('<span class="badge badge-green">🦊 Deployer Wallet Only</span>');
+            else if (m === 'either') badges.push('<span class="badge badge-blue">🦊 Owner Wallet or 🔑 Key</span>');
+            else if (m === 'key') badges.push('<span class="badge badge-amber">🔑 Key Mode</span>');
+            else badges.push('<span class="badge badge-red">⚠️ Not Configured</span>');
+
+            badges.push(serverAuthInfo.customPathActive
+                ? '<span class="badge badge-green">🕶️ Secret Path Active</span>'
+                : '<span class="badge badge-amber">⚠️ Default /admin Path</span>');
+            badges.push('<span class="badge badge-muted">🛡️ 5-Try IP Lockout</span>');
+            $('auth-mode-badge-wrap').innerHTML = badges.join(' ');
+
+            $('key-section-2fa').classList.toggle('hidden', m !== '2fa');
+            $('wallet-login-section').classList.toggle('hidden', !(m === 'wallet' || m === '2fa' || m === 'either'));
+            $('key-login-section').classList.toggle('hidden', !(m === 'key' || m === 'either'));
+            $('auth-divider').classList.toggle('hidden', m !== 'either');
+
+            if (m === '2fa') {
+                $('auth-subtitle').textContent = '2FA Mode is active: enter your FAIRPLAY_ADMIN_KEY and sign with the LitChess deployer/owner wallet to unlock.';
+                $('btn-wallet-login').textContent = '🔐 Verify Key + Sign With Owner Wallet';
+            } else if (m === 'wallet') {
+                $('auth-subtitle').textContent = 'Wallet-Only Mode: sign a one-time challenge with the LitChess contract deployer/owner wallet.';
+                $('btn-wallet-login').textContent = '🦊 Sign In With Owner Wallet';
+            } else if (m === 'disabled') {
+                showAuthError('Admin auth is not configured on the server yet. Verify CONTRACT_ADDRESS owner() or set ADMIN_OWNER_WALLET / FAIRPLAY_ADMIN_KEY in Render.');
+            }
+        }
+
+        async function refreshDashboard(silent = false) {
+            try {
+                const data = await apiGet('/api/admin/fairplay');
+                stateData = data;
+                $('auth-shell').classList.add('hidden');
+                $('dash-shell').classList.remove('hidden');
+                $('auth-error').classList.add('hidden');
+                renderDashboard();
+                if (!silent) showToast('Admin queue synchronized.', 'ok');
+            } catch (err) {
+                if (err.status === 429) {
+                    const sec = err.retryAfterSec || 60;
+                    showAuthError(`🔒 IP temporarily locked (${sec}s remaining) due to rate limit or failed attempts.`);
+                    if (!silent) showToast(err.message, 'err');
+                } else if (err.status === 401 || err.status === 503) {
+                    clearStoredCredentials();
+                    $('dash-shell').classList.add('hidden');
+                    $('auth-shell').classList.remove('hidden');
+                    showAuthError(err.status === 503
+                        ? 'Admin authentication is not configured on the server.'
+                        : (err.message || 'Session expired or unauthorized. Please sign in again.'));
+                    fetchAuthModeConfig();
+                } else {
+                    showToast('Failed to refresh: ' + err.message, 'err');
+                }
+            }
+        }
+
+        function renderSideMetricsHtml(label, name, wallet, stats, isWinner) {
+            const s = stats || {};
+            const reasons = Array.isArray(s.reasons) ? s.reasons : [];
+            const reasonsHtml = reasons.length > 0
+                ? `<ul class="reasons-list">${reasons.map(r => `<li>${esc(r)}</li>`).join('')}</ul>`
+                : `<div style="margin-top:6px; font-size:11px; color:#64748b;">No severe anomaly triggers detected on this side.</div>`;
+            return `
+                <div class="side-metric-box ${isWinner ? 'winner-box' : ''}">
+                    <div class="side-metric-head">
+                        <span>${label} ${esc(name || 'Player')} <span class="mono" style="color:#94a3b8; font-weight:500;">(${esc(shortAddr(wallet))})</span></span>
+                        <span>${statusBadgeHtml(s.verdict || 'clean')} <span class="badge badge-muted">Risk ${s.riskScore ?? 0}/100</span></span>
+                    </div>
+                    <div class="metric-pills">
+                        <span class="metric-chip">Acc: <strong>${fmtNum(s.accuracy, 1, '%')}</strong></span>
+                        <span class="metric-chip">ACPL: <strong>${fmtNum(s.acpl, 1)}</strong></span>
+                        <span class="metric-chip">Top-1: <strong>${fmtNum(s.top1Rate, 0, '%')}</strong></span>
+                        <span class="metric-chip">Dec: <strong>${s.decisionsCounted ?? 0}</strong></span>
+                        <span class="metric-chip">Think: <strong>${s.meanThinkMs ? (s.meanThinkMs / 1000).toFixed(1) + 's' : '—'}</strong></span>
+                        <span class="metric-chip">CV: <strong>${s.timingCv ?? '—'}</strong></span>
+                        <span class="metric-chip">Blurs: <strong>${s.tabBlurs ?? 0}</strong>${s.blurTop1Pct != null ? ` (${s.blurTop1Pct}% T1)` : ''}</span>
+                        <span class="metric-chip">FEN Copy: <strong>${s.midGameFenCopies ?? 0}</strong></span>
+                    </div>
+                    ${reasonsHtml}
+                </div>
+            `;
+        }
+
+        function renderDashboard() {
+            if (!stateData) return;
+            $('meta-oracle').textContent = shortAddr(stateData.oracleWallet);
+            $('meta-owner').textContent = shortAddr(stateData.ownerWallet);
+            $('meta-contract').textContent = shortAddr(stateData.contractAddress);
+            $('meta-v2').textContent = stateData.isV2Contract ? `V2 • Chain ${stateData.chainId}` : `V1 • Chain ${stateData.chainId}`;
+            const method = stateData.authMethod || (adminToken ? 'wallet' : 'key');
+            $('meta-auth-pill').textContent = method === '2fa' ? '🔐 2FA Session' : (method === 'wallet' ? '🦊 Owner Wallet' : '🔑 Key Session');
+            const pathPill = $('meta-path-pill');
+            if (stateData.customPathActive) {
+                pathPill.className = 'badge badge-green';
+                pathPill.textContent = '🕶️ Secret Path';
+            } else {
+                pathPill.className = 'badge badge-amber';
+                pathPill.textContent = '⚠️ Set ADMIN_PATH';
+            }
+            $('meta-sync').textContent = new Date().toLocaleTimeString();
+
+            const holds = stateData.pendingHolds || [];
+            const flags = stateData.openFlags || [];
+            const profiles = stateData.flaggedProfiles || [];
+            const highAudits = stateData.recentHighRiskAudits || [];
+            const allAudits = stateData.recentAudits || [];
+            const resolvedHolds = stateData.resolvedHolds || [];
+            const st = stateData.stats || {};
+
+            $('kpi-holds').textContent = holds.length;
+            $('kpi-flags').textContent = flags.length;
+            $('kpi-banned').textContent = st.bannedCount ?? profiles.filter(p => p.status === 'banned').length;
+            $('kpi-watch').textContent = (st.flaggedCount || 0) + (st.watchCount || 0);
+            $('kpi-audits').textContent = st.totalAuditsCount ?? allAudits.length;
+
+            const holdsPill = $('tab-cnt-holds');
+            holdsPill.textContent = holds.length;
+            holdsPill.classList.toggle('hot', holds.length > 0);
+
+            const flagsPill = $('tab-cnt-flags');
+            flagsPill.textContent = flags.length;
+            flagsPill.classList.toggle('hot', flags.length > 0);
+
+            $('tab-cnt-wallets').textContent = profiles.length;
+            $('tab-cnt-audits').textContent = highAudits.length;
+            $('tab-cnt-history').textContent = resolvedHolds.length;
+
+            renderHoldsPane(holds);
+            renderFlagsPane(flags);
+            renderWalletsPane(profiles);
+            renderAuditsPane(auditFilterMode === 'high' ? highAudits : allAudits);
+            renderHistoryPane(resolvedHolds);
+        }
+
+        function renderHoldsPane(holds) {
+            const box = $('holds-list');
+            if (!holds.length) {
+                box.innerHTML = '<div class="empty-state">✅ No staked payouts are currently held for Fair-Play review.</div>';
+                return;
+            }
+            box.innerHTML = holds.map((h, idx) => {
+                const ar = h.auditReport || {};
+                const wName = h.whiteUsername || ar.whiteName || 'White';
+                const bName = h.blackUsername || ar.blackName || 'Black';
+                const winnerLabel = h.winnerColor === 'w' ? `♔ White (${wName})` : `♚ Black (${bName})`;
+                const restoredTag = h.rehydratedFromDisk ? '<span class="badge badge-blue">💾 Restored After Restart</span>' : '';
+                const cubeTag = h.cubeMultiplier > 1 ? `<span class="badge badge-amber">🎲 ${h.cubeMultiplier}x Cube</span>` : '';
+                return `
+                    <div class="case-card sev-high">
+                        <div class="case-top">
+                            <div>
+                                <div class="case-title">🚨 Held Match: ${esc(wName)} vs ${esc(bName)} • ${esc(h.wagerEth)} zkLTC (${esc(String(h.timeControlName || 'blitz').toUpperCase())})</div>
+                                <div class="case-meta">
+                                    <span class="mono">ID: ${esc(h.matchId)}</span>
+                                    <span>• Apparent Winner: <strong>${esc(winnerLabel)}</strong></span>
+                                    <span>• End: ${esc(h.reason)}</span>
+                                    <span>• Held: ${esc(fmtTime(h.createdAt))}</span>
+                                </div>
+                            </div>
+                            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                                ${restoredTag}
+                                ${cubeTag}
+                                <span class="badge badge-red">ESCROW LOCKED</span>
+                            </div>
+                        </div>
+                        <div class="forensic-grid">
+                            ${renderSideMetricsHtml('♔', wName, h.whiteWallet || ar.whiteWallet, ar.white, h.winnerColor === 'w')}
+                            ${renderSideMetricsHtml('♚', bName, h.blackWallet || ar.blackWallet, ar.black, h.winnerColor === 'b')}
+                        </div>
+                        <div class="action-bar">
+                            <input type="text" class="note-inline" id="hold-note-${idx}" placeholder="Optional admin resolution note...">
+                            <button type="button" class="btn-ghost btn-sm" data-inspect-hold="${idx}">🔍 Inspect Board</button>
+                            <button type="button" class="btn-green btn-sm" data-hold-action="approve_payout" data-hold-idx="${idx}">✅ Approve Payout</button>
+                            <button type="button" class="btn-amber btn-sm" data-hold-action="refund_both" data-hold-idx="${idx}">↩️ Refund Both</button>
+                            <button type="button" class="btn-amber btn-sm" data-hold-action="refund_and_ban" data-hold-idx="${idx}">↩️ Refund &amp; Ban Winner</button>
+                            <button type="button" class="btn-red btn-sm" data-hold-action="award_opponent" data-hold-idx="${idx}">⚖️ Award Clean Opponent &amp; Ban</button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            box.querySelectorAll('[data-inspect-hold]').forEach((btn) => {
+                btn.onclick = () => {
+                    const h = (stateData.pendingHolds || [])[Number(btn.dataset.inspectHold)];
+                    if (h) openReplayModal({
+                        title: `Held Match: ${h.whiteUsername || 'White'} vs ${h.blackUsername || 'Black'}`,
+                        matchId: h.matchId,
+                        pgn: h.pgn || (h.auditReport && h.auditReport.pgn) || '',
+                        initialFen: h.initialFen || (h.auditReport && h.auditReport.initialFen) || null,
+                        whiteName: h.whiteUsername || 'White',
+                        blackName: h.blackUsername || 'Black',
+                        whiteWallet: h.whiteWallet,
+                        blackWallet: h.blackWallet,
+                        audit: h.auditReport
+                    });
+                };
+            });
+
+            box.querySelectorAll('[data-hold-action]').forEach((btn) => {
+                btn.onclick = async () => {
+                    const idx = Number(btn.dataset.holdIdx);
+                    const h = (stateData.pendingHolds || [])[idx];
+                    if (!h) return;
+                    const rawAct = btn.dataset.holdAction;
+                    const note = ($(`hold-note-${idx}`)?.value || '').trim();
+                    const confirmMsgs = {
+                        approve_payout: `Approve payout and release escrowed zkLTC to winner (${shortAddr(h.winnerWallet)})?`,
+                        refund_both: `Abort match on-chain and refund BOTH players in full?`,
+                        refund_and_ban: `Refund BOTH players AND permanently BAN winner (${shortAddr(h.winnerWallet)})?`,
+                        award_opponent: `BAN suspect (${shortAddr(h.winnerWallet)}) and award full staked pot on-chain to clean opponent (${shortAddr(h.cleanOpponentWallet)})?`
+                    };
+                    if (!window.confirm(confirmMsgs[rawAct])) return;
+
+                    btn.disabled = true;
+                    try {
+                        const payload = {
+                            matchId: h.matchId,
+                            action: rawAct === 'refund_and_ban' ? 'refund_both' : rawAct,
+                            banSuspect: rawAct === 'refund_and_ban',
+                            note
+                        };
+                        const res = await apiResolve(payload);
+                        showToast(`Resolved hold (${res.action}) — on-chain transaction queued!`, 'ok');
+                        await refreshDashboard(true);
+                    } catch (err) {
+                        showToast('Resolution failed: ' + err.message, 'err');
+                        btn.disabled = false;
+                    }
+                };
+            });
+        }
+
+        function renderFlagsPane(flags) {
+            const box = $('flags-list');
+            if (!flags.length) {
+                box.innerHTML = '<div class="empty-state">✅ No open opponent Fair-Play flags.</div>';
+                return;
+            }
+            box.innerHTML = flags.map((f, idx) => {
+                const ar = f.auditReport;
+                const auditHtml = ar ? `
+                    <div class="forensic-grid">
+                        ${renderSideMetricsHtml('♔', ar.whiteName, ar.whiteWallet, ar.white, false)}
+                        ${renderSideMetricsHtml('♚', ar.blackName, ar.blackWallet, ar.black, false)}
+                    </div>
+                ` : '<div style="font-size:11.5px; color:var(--muted);">No automated engine audit attached (game may have been under 8 plies).</div>';
+
+                return `
+                    <div class="case-card sev-med">
+                        <div class="case-top">
+                            <div>
+                                <div class="case-title">🚩 Flagged Suspect: ${esc(f.suspectName)} <span class="mono" style="color:#94a3b8; font-weight:500;">(${esc(shortAddr(f.suspect))})</span></div>
+                                <div class="case-meta">
+                                    <span>Reported by <strong>${esc(f.reporterName)}</strong></span>
+                                    <span>• Match: <span class="mono">${esc(shortAddr(f.matchId))}</span></span>
+                                    <span>• Reason: <strong style="color:#fde68a;">"${esc(f.reason)}"</strong></span>
+                                    <span>• ${esc(fmtTime(f.createdAt))}</span>
+                                </div>
+                            </div>
+                            <div>${statusBadgeHtml(f.suspectStatus)}</div>
+                        </div>
+                        ${auditHtml}
+                        <div class="action-bar">
+                            <input type="text" class="note-inline" id="flag-note-${idx}" placeholder="Optional admin note...">
+                            <button type="button" class="btn-ghost btn-sm" data-inspect-flag="${idx}">🔍 Inspect Board</button>
+                            <button type="button" class="btn-green btn-sm" data-flag-act="dismiss_flag" data-flag-idx="${idx}">✅ Dismiss (Clean)</button>
+                            <button type="button" class="btn-amber btn-sm" data-flag-act="flag_suspect" data-flag-idx="${idx}">⚠️ Mark Suspect Flagged</button>
+                            <button type="button" class="btn-red btn-sm" data-flag-act="confirm_violation" data-flag-idx="${idx}">🚫 Confirm Violation &amp; Ban</button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            box.querySelectorAll('[data-inspect-flag]').forEach((btn) => {
+                btn.onclick = () => {
+                    const f = (stateData.openFlags || [])[Number(btn.dataset.inspectFlag)];
+                    if (!f) return;
+                    openReplayModal({
+                        title: `Flagged Match: ${f.whiteName || 'White'} vs ${f.blackName || 'Black'}`,
+                        matchId: f.matchId,
+                        pgn: f.pgn || '',
+                        initialFen: f.initialFen || null,
+                        whiteName: f.whiteName || 'White',
+                        blackName: f.blackName || 'Black',
+                        whiteWallet: f.auditReport && f.auditReport.whiteWallet,
+                        blackWallet: f.auditReport && f.auditReport.blackWallet,
+                        audit: f.auditReport
+                    });
+                };
+            });
+
+            box.querySelectorAll('[data-flag-act]').forEach((btn) => {
+                btn.onclick = async () => {
+                    const idx = Number(btn.dataset.flagIdx);
+                    const f = (stateData.openFlags || [])[idx];
+                    if (!f) return;
+                    const act = btn.dataset.flagAct;
+                    const note = ($(`flag-note-${idx}`)?.value || '').trim();
+                    if (act === 'confirm_violation' && !window.confirm(`Confirm violation and BAN ${f.suspectName} (${shortAddr(f.suspect)})?`)) return;
+
+                    btn.disabled = true;
+                    try {
+                        if (act === 'flag_suspect') {
+                            await apiResolve({ action: 'confirm_violation', matchId: f.matchId, wallet: f.suspect, status: 'flagged', note: note || 'Flagged via opponent report' });
+                        } else {
+                            await apiResolve({ action: act, matchId: f.matchId, wallet: f.suspect, status: 'banned', note });
+                        }
+                        showToast('Flag resolved.', 'ok');
+                        await refreshDashboard(true);
+                    } catch (err) {
+                        showToast('Action failed: ' + err.message, 'err');
+                        btn.disabled = false;
+                    }
+                };
+            });
+        }
+
+        function renderWalletsPane(profiles) {
+            const wrap = $('wallets-table-wrap');
+            if (!profiles.length) {
+                wrap.innerHTML = '<div class="empty-state">✅ No wallets are currently on the Watchlist, Flagged, or Banned list.</div>';
+                return;
+            }
+            wrap.innerHTML = `
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Player / Wallet</th>
+                            <th>Status</th>
+                            <th>Rolling Risk</th>
+                            <th>Games / Avg Acc</th>
+                            <th>Avg ACPL / Top-1</th>
+                            <th>Blurs / FEN / Reports</th>
+                            <th>Admin Note</th>
+                            <th>Quick Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${profiles.map((p, idx) => `
+                            <tr>
+                                <td>
+                                    <strong>${esc(p.username || 'Player')}</strong><br>
+                                    <span class="mono" style="font-size:11px; color:var(--muted);">${esc(p.wallet)}</span>
+                                </td>
+                                <td>${statusBadgeHtml(p.status)}</td>
+                                <td><strong>${p.rollingRiskScore ?? 0}</strong>/100</td>
+                                <td>${p.gamesAudited ?? 0}g • <strong>${fmtNum(p.avgAccuracy, 1, '%')}</strong></td>
+                                <td>${fmtNum(p.avgAcpl, 1)} • ${fmtNum(p.avgTop1Rate, 0, '%')}</td>
+                                <td>${p.totalTabBlurs ?? 0} / ${p.totalFenCopies ?? 0} / ${p.manualReportsAgainst ?? 0}</td>
+                                <td style="max-width:160px; color:var(--muted); font-size:11px;">${esc(p.adminNote || '—')}</td>
+                                <td>
+                                    <div style="display:flex; gap:5px; flex-wrap:wrap;">
+                                        <button type="button" class="btn-green btn-sm" data-set-status="clean" data-wallet="${esc(p.wallet)}">🔓 Clean / Unban</button>
+                                        ${p.status !== 'flagged' ? `<button type="button" class="btn-amber btn-sm" data-set-status="flagged" data-wallet="${esc(p.wallet)}">⚠️ Flag</button>` : ''}
+                                        ${p.status !== 'banned' ? `<button type="button" class="btn-red btn-sm" data-set-status="banned" data-wallet="${esc(p.wallet)}">🚫 Ban</button>` : ''}
+                                    </div>
+                                </td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            `;
+
+            wrap.querySelectorAll('[data-set-status]').forEach((btn) => {
+                btn.onclick = async () => {
+                    const wallet = btn.dataset.wallet;
+                    const status = btn.dataset.setStatus;
+                    const note = window.prompt(`Optional admin note for setting ${shortAddr(wallet)} to ${status.toUpperCase()}:`, status === 'clean' ? 'Cleared / Unbanned by admin' : '');
+                    if (note === null) return;
+                    btn.disabled = true;
+                    try {
+                        await apiResolve({ action: 'set_wallet_status', wallet, status, note });
+                        showToast(`Wallet ${shortAddr(wallet)} updated to ${status.toUpperCase()}.`, 'ok');
+                        await refreshDashboard(true);
+                    } catch (err) {
+                        showToast('Update failed: ' + err.message, 'err');
+                        btn.disabled = false;
+                    }
+                };
+            });
+        }
+
+        async function runWalletLookup() {
+            const q = ($('wallet-lookup-input').value || '').trim();
+            const resBox = $('wallet-lookup-result');
+            if (!q) {
+                resBox.classList.add('hidden');
+                return;
+            }
+            try {
+                const data = await apiGet('/api/admin/fairplay?wallet=' + encodeURIComponent(q));
+                if (!data.lookup || !data.lookup.profile) {
+                    resBox.innerHTML = `<div style="font-size:12.5px; color:#fca5a5;">No matching player or valid 0x wallet found for "${esc(q)}".</div>`;
+                    resBox.classList.remove('hidden');
+                    return;
+                }
+                const p = data.lookup.profile;
+                const audits = data.lookup.audits || [];
+                resBox.innerHTML = `
+                    <div class="case-top">
+                        <div>
+                            <div class="case-title">👤 ${esc(p.username)} <span class="mono" style="color:#93c5fd; font-size:12px;">${esc(p.wallet)}</span></div>
+                            <div class="case-meta">
+                                <span>Blitz: <strong>${p.ratings?.blitz ?? 2000}</strong></span>
+                                <span>• Bullet: <strong>${p.ratings?.bullet ?? 2000}</strong></span>
+                                <span>• Rapid: <strong>${p.ratings?.rapid ?? 2000}</strong></span>
+                                <span>• Games Audited: <strong>${p.gamesAudited ?? 0}</strong></span>
+                                <span>• Rolling Risk: <strong>${p.rollingRiskScore ?? 0}/100</strong></span>
+                                <span>• Avg Acc: <strong>${fmtNum(p.avgAccuracy, 1, '%')}</strong></span>
+                                <span>• Reports: <strong>${p.manualReportsAgainst ?? 0}</strong></span>
+                            </div>
+                        </div>
+                        <div>${statusBadgeHtml(p.status)}</div>
+                    </div>
+                    <div class="action-bar" style="margin-top:10px;">
+                        <input type="text" class="note-inline" id="lookup-admin-note" value="${esc(p.adminNote || '')}" placeholder="Internal admin note...">
+                        <button type="button" class="btn-green btn-sm" data-lk-status="clean">🔓 Set Clean (Unban)</button>
+                        <button type="button" class="btn-ghost btn-sm" data-lk-status="watch">👀 Watch</button>
+                        <button type="button" class="btn-amber btn-sm" data-lk-status="flagged">⚠️ Flagged</button>
+                        <button type="button" class="btn-red btn-sm" data-lk-status="banned">🚫 Ban Wallet</button>
+                    </div>
+                    ${audits.length ? `
+                        <div style="margin-top:10px; font-size:11.5px; color:var(--muted);">
+                            Recent Audited Matches (${audits.length}):
+                            ${audits.slice(0, 6).map((a, i) => `
+                                <button type="button" class="btn-ghost btn-sm" style="margin:4px 4px 0 0;" data-lk-audit="${i}">
+                                    🔍 ${esc(a.whiteName)} vs ${esc(a.blackName)} (${a.verdict})
+                                </button>
+                            `).join('')}
+                        </div>
+                    ` : ''}
+                `;
+                resBox.classList.remove('hidden');
+
+                resBox.querySelectorAll('[data-lk-status]').forEach((btn) => {
+                    btn.onclick = async () => {
+                        const status = btn.dataset.lkStatus;
+                        const note = ($('lookup-admin-note')?.value || '').trim();
+                        btn.disabled = true;
+                        try {
+                            await apiResolve({ action: 'set_wallet_status', wallet: p.wallet, status, note });
+                            showToast(`Updated ${p.username} (${shortAddr(p.wallet)}) → ${status.toUpperCase()}.`, 'ok');
+                            await refreshDashboard(true);
+                            await runWalletLookup();
+                        } catch (err) {
+                            showToast('Failed: ' + err.message, 'err');
+                            btn.disabled = false;
+                        }
+                    };
+                });
+
+                resBox.querySelectorAll('[data-lk-audit]').forEach((btn) => {
+                    btn.onclick = () => {
+                        const a = audits[Number(btn.dataset.lkAudit)];
+                        if (a) openReplayModal({
+                            title: `Audit: ${a.whiteName} vs ${a.blackName}`,
+                            matchId: a.matchId,
+                            pgn: a.pgn || '',
+                            initialFen: a.initialFen || null,
+                            whiteName: a.whiteName,
+                            blackName: a.blackName,
+                            whiteWallet: a.whiteWallet,
+                            blackWallet: a.blackWallet,
+                            audit: a
+                        });
+                    };
+                });
+            } catch (err) {
+                showToast('Lookup error: ' + err.message, 'err');
+            }
+        }
+
+        function renderAuditsPane(audits) {
+            const wrap = $('audits-table-wrap');
+            $('btn-audit-filter-high').className = auditFilterMode === 'high' ? 'btn-sm' : 'btn-ghost btn-sm';
+            $('btn-audit-filter-all').className = auditFilterMode === 'all' ? 'btn-sm' : 'btn-ghost btn-sm';
+
+            if (!audits.length) {
+                wrap.innerHTML = '<div class="empty-state">No audited matches in this view yet.</div>';
+                return;
+            }
+            wrap.innerHTML = `
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Match</th>
+                            <th>Format / Stake</th>
+                            <th>White Acc / Risk</th>
+                            <th>Black Acc / Risk</th>
+                            <th>Verdict</th>
+                            <th>Recorded</th>
+                            <th>Inspect</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${audits.map((a, idx) => `
+                            <tr>
+                                <td>
+                                    <strong>${esc(a.whiteName || 'White')}</strong> vs <strong>${esc(a.blackName || 'Black')}</strong><br>
+                                    <span class="mono" style="font-size:10.5px; color:var(--muted);">${esc(shortAddr(a.matchId))} (${a.moveCount || 0} plies)</span>
+                                </td>
+                                <td>${esc(String(a.timeControl || 'blitz').toUpperCase())} ${a.isPaidMode ? `• 💰 ${esc(a.wagerEth)} zkLTC` : '• Free'}</td>
+                                <td>${fmtNum(a.white?.accuracy, 1, '%')} • Risk <strong>${a.white?.riskScore ?? 0}</strong></td>
+                                <td>${fmtNum(a.black?.accuracy, 1, '%')} • Risk <strong>${a.black?.riskScore ?? 0}</strong></td>
+                                <td>${statusBadgeHtml(a.heldForReview ? 'high_risk' : a.verdict)}</td>
+                                <td style="font-size:11px; color:var(--muted);">${esc(fmtTime(a.recordedAt))}</td>
+                                <td><button type="button" class="btn-ghost btn-sm" data-open-audit="${idx}">🔍 Inspect</button></td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            `;
+
+            wrap.querySelectorAll('[data-open-audit]').forEach((btn) => {
+                btn.onclick = () => {
+                    const a = audits[Number(btn.dataset.openAudit)];
+                    if (a) openReplayModal({
+                        title: `Audit: ${a.whiteName || 'White'} vs ${a.blackName || 'Black'}`,
+                        matchId: a.matchId,
+                        pgn: a.pgn || '',
+                        initialFen: a.initialFen || null,
+                        whiteName: a.whiteName || 'White',
+                        blackName: a.blackName || 'Black',
+                        whiteWallet: a.whiteWallet,
+                        blackWallet: a.blackWallet,
+                        audit: a
+                    });
+                };
+            });
+        }
+
+        function renderHistoryPane(resolvedHolds) {
+            const wrap = $('history-table-wrap');
+            if (!resolvedHolds.length) {
+                wrap.innerHTML = '<div class="empty-state">No resolved Fair-Play holds yet.</div>';
+                return;
+            }
+            wrap.innerHTML = `
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Match</th>
+                            <th>Wager</th>
+                            <th>Resolution</th>
+                            <th>Admin Note</th>
+                            <th>Resolved At</th>
+                            <th>Inspect</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${resolvedHolds.map((h, idx) => `
+                            <tr>
+                                <td>
+                                    <strong>${esc(h.whiteUsername || 'White')}</strong> vs <strong>${esc(h.blackUsername || 'Black')}</strong><br>
+                                    <span class="mono" style="font-size:10.5px; color:var(--muted);">${esc(shortAddr(h.matchId))}</span>
+                                </td>
+                                <td>${esc(h.wagerEth || 0)} zkLTC</td>
+                                <td><span class="badge badge-blue">${esc(String(h.resolutionAction || 'resolved').toUpperCase())}</span></td>
+                                <td style="font-size:11.5px; color:var(--muted);">${esc(h.adminNote || '—')}</td>
+                                <td style="font-size:11px; color:var(--muted);">${esc(fmtTime(h.resolvedAt))}</td>
+                                <td><button type="button" class="btn-ghost btn-sm" data-open-hist="${idx}">🔍 Inspect</button></td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            `;
+            wrap.querySelectorAll('[data-open-hist]').forEach((btn) => {
+                btn.onclick = () => {
+                    const h = resolvedHolds[Number(btn.dataset.openHist)];
+                    if (h) openReplayModal({
+                        title: `Resolved Hold: ${h.whiteUsername || 'White'} vs ${h.blackUsername || 'Black'}`,
+                        matchId: h.matchId,
+                        pgn: h.pgn || (h.auditReport && h.auditReport.pgn) || '',
+                        initialFen: h.initialFen || null,
+                        whiteName: h.whiteUsername || 'White',
+                        blackName: h.blackUsername || 'Black',
+                        whiteWallet: h.whiteWallet,
+                        blackWallet: h.blackWallet,
+                        audit: h.auditReport
+                    });
+                };
+            });
+        }
+
+        // ==================== INTERACTIVE BOARD REPLAY MODAL ====================
+        function renderReplayBoard() {
+            const c = new Chess();
+            if (rpInitialFen) {
+                try { c.load(rpInitialFen); } catch (_) {}
+            }
+            let lastMove = null;
+            for (let i = 0; i <= rpIndex && i < rpMoves.length; i++) {
+                lastMove = c.move(rpMoves[i]);
+            }
+
+            const arr = c.board();
+            const inCheck = c.in_check();
+            const turn = c.turn();
+            const blackBottom = rpOrientation === 'b';
+            const files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+
+            let html = '';
+            for (let vr = 0; vr < 8; vr++) {
+                const r = blackBottom ? (7 - vr) : vr;
+                for (let vc = 0; vc < 8; vc++) {
+                    const col = blackBottom ? (7 - vc) : vc;
+                    const sqName = files[col] + (8 - r);
+                    const isLight = (r + col) % 2 === 0;
+                    const p = arr[r][col];
+                    let cls = 'sq ' + (isLight ? 'sq-light' : 'sq-dark');
+                    if (lastMove && sqName === lastMove.from) cls += ' sq-hl-from';
+                    if (lastMove && sqName === lastMove.to) cls += ' sq-hl-to';
+                    if (inCheck && p && p.type === 'k' && p.color === turn) cls += ' sq-check';
+
+                    let inner = '';
+                    if (vc === 0) inner += `<span class="coord-r">${8 - r}</span>`;
+                    if (vr === 7) inner += `<span class="coord-f">${files[col]}</span>`;
+                    if (p) {
+                        const code = p.color + p.type.toUpperCase();
+                        inner += `<img src="https://chessboardjs.com/img/chesspieces/wikipedia/${code}.png" alt="${code}" />`;
+                    }
+                    html += `<div class="${cls}">${inner}</div>`;
+                }
+            }
+            $('rp-board').innerHTML = html;
+
+            document.querySelectorAll('#rp-moves .mv-cell').forEach((el) => {
+                el.classList.toggle('active', Number(el.dataset.idx) === rpIndex);
+            });
+        }
+
+        function openReplayModal(info) {
+            rpPgn = info.pgn || '';
+            rpInitialFen = info.initialFen || null;
+            rpOrientation = 'w';
+            rpMoves = [];
+
+            const parser = new Chess();
+            if (rpInitialFen) {
+                try { parser.load(rpInitialFen); } catch (_) {}
+            }
+            if (rpPgn) {
+                try { parser.load_pgn(rpPgn); rpMoves = parser.history(); } catch (_) {}
+            }
+            rpIndex = rpMoves.length - 1;
+
+            $('rp-title').textContent = '🔍 ' + (info.title || 'Match Forensic Replay');
+            $('rp-sub').textContent = `Match ID: ${info.matchId || '—'} • ${rpMoves.length} half-moves`;
+
+            const ar = info.audit;
+            $('rp-forensics').innerHTML = ar ? `
+                <div class="forensic-grid" style="grid-template-columns:1fr;">
+                    ${renderSideMetricsHtml('♔', info.whiteName, info.whiteWallet, ar.white, false)}
+                    ${renderSideMetricsHtml('♚', info.blackName, info.blackWallet, ar.black, false)}
+                </div>
+            ` : '<div style="font-size:12px; color:var(--muted);">No automated audit metrics stored for this match.</div>';
+
+            const mvBox = $('rp-moves');
+            if (!rpMoves.length) {
+                mvBox.innerHTML = '<div style="grid-column:1 / -1; color:var(--muted); padding:8px;">No PGN moves recorded.</div>';
+            } else {
+                let mHtml = '';
+                let num = 1;
+                for (let i = 0; i < rpMoves.length; i += 2) {
+                    const wMv = rpMoves[i] || '';
+                    const bMv = rpMoves[i + 1] || '';
+                    mHtml += `<div class="mv-num">${num}.</div>`;
+                    mHtml += `<div class="mv-cell" data-idx="${i}">${esc(wMv)}</div>`;
+                    mHtml += bMv ? `<div class="mv-cell" data-idx="${i + 1}">${esc(bMv)}</div>` : '<div></div>';
+                    num++;
+                }
+                mvBox.innerHTML = mHtml;
+                mvBox.querySelectorAll('.mv-cell').forEach((cell) => {
+                    cell.onclick = () => {
+                        rpIndex = Number(cell.dataset.idx);
+                        renderReplayBoard();
+                    };
+                });
+            }
+
+            renderReplayBoard();
+            $('replay-modal').classList.remove('hidden');
+        }
+
+        // ==================== EVENT WIRING ====================
+        $('btn-toggle-key-vis').onclick = () => {
+            const inp = $('admin-key-input');
+            inp.type = inp.type === 'password' ? 'text' : 'password';
+        };
+        $('btn-toggle-2fa-vis').onclick = () => {
+            const inp = $('admin-key-2fa-input');
+            inp.type = inp.type === 'password' ? 'text' : 'password';
+        };
+
+        async function attemptWalletLogin() {
+            $('auth-error').classList.add('hidden');
+            const is2fa = serverAuthInfo.authMode === '2fa';
+            const twoFaKey = is2fa ? ($('admin-key-2fa-input').value || '').trim() : '';
+            if (is2fa && twoFaKey.length < 16) {
+                showAuthError('2FA Mode requires entering your FAIRPLAY_ADMIN_KEY (16+ chars) before signing with your wallet.');
+                return;
+            }
+
+            const wallets = listAvailableWallets();
+            if (!wallets.length) {
+                showAuthError('No Web3 EVM wallet detected in this browser. Open in a wallet-enabled browser (MetaMask, Rabby, OKX, Trust, etc.).');
+                return;
+            }
+
+            let chosen = wallets[0];
+            if (wallets.length > 1) {
+                chosen = await pickWalletProvider(wallets);
+                if (!chosen) return;
+            }
+
+            const btn = $('btn-wallet-login');
+            const prevLabel = btn.textContent;
+            btn.disabled = true;
+            btn.textContent = 'Connecting wallet...';
+
+            try {
+                const accounts = await chosen.provider.request({ method: 'eth_requestAccounts' });
+                if (!accounts || !accounts.length) throw new Error('No wallet account authorized.');
+                const address = accounts[0];
+
+                btn.textContent = 'Requesting challenge...';
+                const nonceRes = await fetch('/api/admin/auth/nonce', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ address })
+                });
+                const nonceData = await nonceRes.json().catch(() => ({}));
+                if (!nonceRes.ok) {
+                    throw new Error(nonceData.error || `Challenge error (HTTP ${nonceRes.status})`);
+                }
+
+                btn.textContent = 'Sign message in wallet...';
+                let signature;
+                try {
+                    signature = await chosen.provider.request({
+                        method: 'personal_sign',
+                        params: [utf8ToHex(nonceData.message), address]
+                    });
+                } catch (signErr) {
+                    // Some legacy providers expect [address, message] parameter order
+                    if (signErr && (signErr.code === 4001 || String(signErr.message || '').toLowerCase().includes('reject'))) {
+                        throw new Error('Signature rejected in wallet.');
+                    }
+                    signature = await chosen.provider.request({
+                        method: 'personal_sign',
+                        params: [address, utf8ToHex(nonceData.message)]
+                    });
+                }
+
+                btn.textContent = 'Verifying deployer signature...';
+                const verifyRes = await fetch('/api/admin/auth/verify', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        address,
+                        nonce: nonceData.nonce,
+                        signature,
+                        adminKey: is2fa ? twoFaKey : undefined
+                    })
+                });
+                const verifyData = await verifyRes.json().catch(() => ({}));
+                if (!verifyRes.ok || !verifyData.token) {
+                    throw new Error(verifyData.error || `Verification failed (HTTP ${verifyRes.status})`);
+                }
+
+                clearStoredCredentials();
+                adminToken = verifyData.token;
+                sessionStorage.setItem(SESSION_TOKEN_STORAGE, adminToken);
+                if ($('admin-key-2fa-input')) $('admin-key-2fa-input').value = '';
+
+                await refreshDashboard(true);
+                showToast(`Unlocked via ${verifyData.authMethod === '2fa' ? '2FA (Owner Wallet + Key)' : 'Owner Wallet'}!`, 'ok');
+            } catch (err) {
+                showAuthError(err.message || 'Wallet sign-in failed.');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = prevLabel;
+            }
+        }
+
+        async function attemptKeyLogin() {
+            const val = ($('admin-key-input').value || '').trim();
+            if (val.length < 16) {
+                showAuthError('FAIRPLAY_ADMIN_KEY must be at least 16 characters.');
+                return;
+            }
+            clearStoredCredentials();
+            adminKey = val;
+            sessionStorage.setItem(SESSION_KEY_STORAGE, adminKey);
+            $('btn-admin-login').disabled = true;
+            $('btn-admin-login').textContent = 'Verifying...';
+            try {
+                await refreshDashboard(true);
+                if (adminKey) showToast('Admin console unlocked.', 'ok');
+            } finally {
+                $('btn-admin-login').disabled = false;
+                $('btn-admin-login').textContent = '🔑 Unlock With Admin Key';
+            }
+        }
+
+        $('btn-wallet-login').onclick = attemptWalletLogin;
+        $('btn-admin-login').onclick = attemptKeyLogin;
+        $('admin-key-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') attemptKeyLogin(); });
+        $('admin-key-2fa-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') attemptWalletLogin(); });
+
+        $('btn-logout').onclick = async () => {
+            if (adminToken) {
+                try {
+                    await fetch('/api/admin/auth/logout', {
+                        method: 'POST',
+                        headers: { 'Authorization': 'Bearer ' + adminToken }
+                    });
+                } catch (_) {}
+            }
+            clearStoredCredentials();
+            stateData = null;
+            $('admin-key-input').value = '';
+            if ($('admin-key-2fa-input')) $('admin-key-2fa-input').value = '';
+            $('dash-shell').classList.add('hidden');
+            $('auth-shell').classList.remove('hidden');
+            fetchAuthModeConfig();
+            showToast('Admin session revoked and console locked.', 'info');
+        };
+
+        $('btn-refresh').onclick = () => refreshDashboard(false);
+
+        document.querySelectorAll('.tab-btn').forEach((btn) => {
+            btn.onclick = () => {
+                activeTab = btn.dataset.tab;
+                document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+                ['holds', 'flags', 'wallets', 'audits', 'history'].forEach(t => {
+                    $('pane-' + t).classList.toggle('hidden', t !== activeTab);
+                });
+            };
+        });
+
+        $('btn-wallet-lookup').onclick = runWalletLookup;
+        $('wallet-lookup-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') runWalletLookup(); });
+
+        $('btn-audit-filter-high').onclick = () => {
+            auditFilterMode = 'high';
+            if (stateData) renderAuditsPane(stateData.recentHighRiskAudits || []);
+        };
+        $('btn-audit-filter-all').onclick = () => {
+            auditFilterMode = 'all';
+            if (stateData) renderAuditsPane(stateData.recentAudits || []);
+        };
+
+        $('btn-close-replay').onclick = () => $('replay-modal').classList.add('hidden');
+        $('replay-modal').onclick = (e) => { if (e.target === $('replay-modal')) $('replay-modal').classList.add('hidden'); };
+        $('rp-first').onclick = () => { rpIndex = -1; renderReplayBoard(); };
+        $('rp-prev').onclick = () => { if (rpIndex >= 0) { rpIndex--; renderReplayBoard(); } };
+        $('rp-next').onclick = () => { if (rpIndex < rpMoves.length - 1) { rpIndex++; renderReplayBoard(); } };
+        $('rp-last').onclick = () => { rpIndex = rpMoves.length - 1; renderReplayBoard(); };
+        $('rp-flip').onclick = () => { rpOrientation = rpOrientation === 'w' ? 'b' : 'w'; renderReplayBoard(); };
+        $('rp-copy-pgn').onclick = () => {
+            navigator.clipboard.writeText(rpPgn || 'No PGN recorded.');
+            showToast('PGN copied to clipboard.', 'ok');
+        };
+        document.addEventListener('keydown', (e) => {
+            if ($('replay-modal').classList.contains('hidden')) return;
+            if (e.key === 'Escape') $('replay-modal').classList.add('hidden');
+            else if (e.key === 'ArrowLeft') $('rp-prev').click();
+            else if (e.key === 'ArrowRight') $('rp-next').click();
+        });
+
+        function setupAutoRefresh() {
+            if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+            autoRefreshTimer = setInterval(() => {
+                if (hasActiveCredentials() && $('chk-auto-refresh').checked && $('replay-modal').classList.contains('hidden')) {
+                    refreshDashboard(true);
+                }
+            }, 30000);
+        }
+        setupAutoRefresh();
+
+        fetchAuthModeConfig().then(() => {
+            if (hasActiveCredentials()) {
+                refreshDashboard(true);
+            }
+        });
+    })();
+    </script>
+</body>
+</html>

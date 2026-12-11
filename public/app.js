@@ -1609,6 +1609,213 @@ function launchBountyMatch(data) {
 }
 
 // ============================================================================
+// 4E. CLIENT FAIR-PLAY TELEMETRY, ACCURACY CARD & DISPUTE FLAGGING
+// ============================================================================
+var fairPlayHiddenSince = null;
+var fairPlayBlurredSince = null;
+var fairPlayLastSentAt = 0;
+var fairPlayFlaggedMatches = new Set();
+
+function isLiveMultiplayerMatchForTelemetry() {
+    return Boolean(
+        isMatchActive &&
+        !gameResultSettled &&
+        !isSpectator &&
+        !isReplayMode &&
+        currentMode !== 'solo' &&
+        activeMatchId &&
+        p2pSocket &&
+        p2pSocket.readyState === WebSocket.OPEN
+    );
+}
+
+function sendFairPlayTelemetry(eventType, durationMs = 0) {
+    if (!isLiveMultiplayerMatchForTelemetry()) return;
+    const now = Date.now();
+    if (now - fairPlayLastSentAt < 300) return;
+    fairPlayLastSentAt = now;
+    try {
+        p2pSocket.send(JSON.stringify({
+            type: 'FAIRPLAY_TELEMETRY',
+            event: eventType,
+            durationMs: Math.max(0, Math.round(durationMs)),
+            ply: game.history().length
+        }));
+    } catch (_) {}
+}
+
+function bindFairPlayTelemetryListeners() {
+    if (window._litchessFairPlayBound) return;
+    window._litchessFairPlayBound = true;
+
+    document.addEventListener('visibilitychange', () => {
+        if (!isLiveMultiplayerMatchForTelemetry()) {
+            fairPlayHiddenSince = null;
+            return;
+        }
+        if (document.hidden) {
+            fairPlayHiddenSince = Date.now();
+        } else if (fairPlayHiddenSince) {
+            const awayMs = Date.now() - fairPlayHiddenSince;
+            fairPlayHiddenSince = null;
+            if (awayMs >= 900) sendFairPlayTelemetry('TAB_SWITCH', awayMs);
+        }
+    });
+
+    window.addEventListener('blur', () => {
+        if (!isLiveMultiplayerMatchForTelemetry()) {
+            fairPlayBlurredSince = null;
+            return;
+        }
+        if (!document.hidden) fairPlayBlurredSince = Date.now();
+    });
+
+    window.addEventListener('focus', () => {
+        if (fairPlayBlurredSince && isLiveMultiplayerMatchForTelemetry()) {
+            const awayMs = Date.now() - fairPlayBlurredSince;
+            fairPlayBlurredSince = null;
+            if (awayMs >= 1000) sendFairPlayTelemetry('WINDOW_BLUR', awayMs);
+        } else {
+            fairPlayBlurredSince = null;
+        }
+    });
+}
+
+function injectFairPlayUiElements() {
+    if (!document.getElementById('lit-fairplay-styles')) {
+        $('head').append(`
+            <style id="lit-fairplay-styles">
+                .fairplay-report-card {
+                    width: 100%;
+                    max-width: 490px;
+                    margin-top: 10px;
+                    background: linear-gradient(135deg, rgba(19, 24, 36, 0.96), rgba(11, 14, 22, 0.98));
+                    border: 1px solid #334155;
+                    border-radius: 8px;
+                    padding: 10px 12px;
+                    font-size: 11.5px;
+                }
+                .fairplay-report-head {
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: center;
+                    margin-bottom: 8px;
+                    font-weight: 800;
+                    color: #f8fafc;
+                }
+                .fp-pill-clean { background: rgba(16, 185, 129, 0.16); border: 1px solid #10b981; color: #34d399; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; }
+                .fp-pill-elevated { background: rgba(245, 158, 11, 0.18); border: 1px solid #f59e0b; color: #fde68a; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; }
+                .fp-pill-review { background: rgba(239, 68, 68, 0.2); border: 1px solid #ef4444; color: #fca5a5; padding: 2px 8px; border-radius: 999px; font-size: 10px; font-weight: 800; }
+                .fairplay-sides-grid {
+                    display: grid;
+                    grid-template-columns: 1fr 1fr;
+                    gap: 8px;
+                }
+                .fairplay-side-box {
+                    background: #090c13;
+                    border: 1px solid #1e293b;
+                    border-radius: 6px;
+                    padding: 7px 9px;
+                }
+                .fairplay-side-label { color: #94a3b8; font-size: 10.5px; font-weight: 700; margin-bottom: 3px; }
+                .fairplay-side-acc { font-size: 15px; font-weight: 900; font-family: monospace; color: #ffffff; }
+                .fairplay-side-sub { font-size: 10px; color: #93c5fd; font-family: monospace; margin-top: 2px; }
+                .btn-flag-fp { background: rgba(239, 68, 68, 0.18); border: 1px solid #ef4444; color: #fca5a5; }
+                .btn-flag-fp:hover { background: #dc2626; color: #ffffff; }
+            </style>
+        `);
+    }
+
+    if (!$('#fairplay-report-card').length && $('#post-game-controls').length) {
+        $('#post-game-controls').before(`
+            <div id="fairplay-report-card" class="fairplay-report-card hidden-element">
+                <div class="fairplay-report-head">
+                    <span>🛡️ Fair-Play &amp; Accuracy Audit</span>
+                    <span id="fp-verdict-pill" class="fp-pill-clean">✅ Clean</span>
+                </div>
+                <div class="fairplay-sides-grid">
+                    <div class="fairplay-side-box">
+                        <div class="fairplay-side-label">♔ White Accuracy</div>
+                        <div class="fairplay-side-acc" id="fp-white-acc">--%</div>
+                        <div class="fairplay-side-sub" id="fp-white-sub">ACPL -- • Top-1 --%</div>
+                    </div>
+                    <div class="fairplay-side-box">
+                        <div class="fairplay-side-label">♚ Black Accuracy</div>
+                        <div class="fairplay-side-acc" id="fp-black-acc">--%</div>
+                        <div class="fairplay-side-sub" id="fp-black-sub">ACPL -- • Top-1 --%</div>
+                    </div>
+                </div>
+            </div>
+        `);
+    }
+
+    if (!$('#btn-flag-fairplay').length && $('#post-game-controls').length) {
+        $('#post-game-controls').append(`
+            <button type="button" id="btn-flag-fairplay" class="btn-flag-fp hidden-element" title="Flag this match for Fair-Play & Engine Review">🚩 Flag Fair-Play</button>
+        `);
+        $('#btn-flag-fairplay').click(handleFlagMatchFairPlay);
+    }
+}
+
+function renderFairPlayReportCard(data) {
+    injectFairPlayUiElements();
+    if (!data) return;
+
+    const w = data.white || {};
+    const b = data.black || {};
+    const fmtAcc = (v) => (v !== null && v !== undefined) ? `${Number(v).toFixed(1)}%` : 'N/A';
+    const fmtAcpl = (v) => (v !== null && v !== undefined) ? Number(v).toFixed(1) : '--';
+    const fmtTop1 = (v) => (v !== null && v !== undefined) ? `${Number(v).toFixed(0)}%` : '--%';
+
+    $('#fp-white-acc').text(fmtAcc(w.accuracy));
+    $('#fp-white-sub').text(`ACPL ${fmtAcpl(w.acpl)} • Top-1 ${fmtTop1(w.top1Rate)} (${w.decisionsCounted || 0}m)`);
+
+    $('#fp-black-acc').text(fmtAcc(b.accuracy));
+    $('#fp-black-sub').text(`ACPL ${fmtAcpl(b.acpl)} • Top-1 ${fmtTop1(b.top1Rate)} (${b.decisionsCounted || 0}m)`);
+
+    const pill = $('#fp-verdict-pill').removeClass('fp-pill-clean fp-pill-elevated fp-pill-review');
+    if (data.heldForReview || data.verdict === 'high_risk') {
+        pill.addClass('fp-pill-review').text(data.heldForReview ? '🚨 Payout Held — Review' : '🚨 Flagged for Review');
+    } else if (data.verdict === 'elevated') {
+        pill.addClass('fp-pill-elevated').text('⚠️ Elevated Accuracy');
+    } else {
+        pill.addClass('fp-pill-clean').text('✅ Verified Fair-Play');
+    }
+
+    $('#fairplay-report-card').removeClass('hidden-element');
+}
+
+function handleFlagMatchFairPlay() {
+    if (!activeMatchId || currentMode === 'solo') return;
+    if (fairPlayFlaggedMatches.has(activeMatchId)) {
+        showToast("This match has already been flagged for Fair-Play review.", "info");
+        return;
+    }
+    const reason = window.prompt(
+        "Flag this match for Fair-Play Review — briefly note why (e.g., robotic timing, suspected engine assistance):",
+        "Suspected engine assistance"
+    );
+    if (reason === null) return;
+
+    const sock = (p2pSocket && p2pSocket.readyState === WebSocket.OPEN)
+        ? p2pSocket
+        : ((lobbySocket && lobbySocket.readyState === WebSocket.OPEN) ? lobbySocket : null);
+
+    if (!sock) {
+        showToast("Not connected to server to submit Fair-Play flag.", "error");
+        return;
+    }
+
+    sock.send(JSON.stringify({
+        type: 'FAIRPLAY_FLAG_MATCH',
+        matchId: activeMatchId,
+        suspectWallet: opponentWallet || null,
+        reason: String(reason || 'Suspected engine assistance').trim().slice(0, 220)
+    }));
+    $('#btn-flag-fairplay').prop('disabled', true).text('🚩 Flagging...');
+}
+
+// ============================================================================
 // 4B. NON-CUSTODIAL SESSION VAULT CONTROLLER
 // ============================================================================
 function updateVaultAvailabilityUI() {
@@ -4030,6 +4237,45 @@ function handleStandardP2PMessage(data, isRestored = false) {
         return;
     }
 
+    if (data.type === 'FAIRPLAY_AUDIT_PENDING') {
+        $('#tx-status-badge').text('🛡️ Fair-Play Check...').removeClass('hidden-element');
+        appendSystemMessage(data.message || '🛡️ Running automated Fair-Play verification...', false);
+        return;
+    }
+
+    if (data.type === 'FAIRPLAY_HOLD_ACTIVE') {
+        $('#tx-status-badge').text('🚨 Fair-Play Hold').removeClass('hidden-element');
+        appendSystemMessage(data.message || '🛡️ Payout held for Fair-Play review.', true);
+        showToast('🛡️ Payout held for Fair-Play verification. Funds remain safely in escrow.', 'warn', 7000);
+        return;
+    }
+
+    if (data.type === 'FAIRPLAY_HOLD_RESOLVED') {
+        const labels = {
+            approved: '✅ Fair-Play review cleared — payout released!',
+            refunded: '🛡️ Fair-Play review concluded — match stakes refunded.',
+            forfeited_to_opponent: '🛡️ Fair-Play violation confirmed — payout awarded to clean opponent.'
+        };
+        const msg = labels[data.resolution] || '🛡️ Fair-Play review resolved.';
+        appendSystemMessage(msg, false);
+        showToast(msg, 'info', 6000);
+        checkClaimablePayoutBalance(true);
+        refreshVaultStatus();
+        return;
+    }
+
+    if (data.type === 'FAIRPLAY_REPORT') {
+        renderFairPlayReportCard(data);
+        return;
+    }
+
+    if (data.type === 'FAIRPLAY_FLAG_ACK') {
+        if (data.matchId) fairPlayFlaggedMatches.add(data.matchId);
+        $('#btn-flag-fairplay').prop('disabled', true).text('🚩 Flagged ✓');
+        showToast(data.message || 'Match flagged for Fair-Play review.', data.duplicate ? 'info' : 'success', 4500);
+        return;
+    }
+
     if (data.type === 'SPECTATOR_MODE') {
         if (data.sessionId) mySessionId = data.sessionId;
         enterSpectatorMode();
@@ -4540,7 +4786,8 @@ function executePremoves() {
                 sessionId: mySessionId,
                 from: move.from,
                 to: move.to,
-                promotion: pm.promotion || 'q'
+                promotion: pm.promotion || 'q',
+                isPremove: true
             }));
         }
         EventBus.emit('moveMade', { captured: !!move.captured, isPremove: true });
@@ -4638,7 +4885,8 @@ function initChessboard() {
                     sessionId: mySessionId,
                     from: source,
                     to: target,
-                    promotion: promotion
+                    promotion: promotion,
+                    isPremove: false
                 }));
             }
             if (game.history().length < 2) startOpeningCountdownDisplay();
@@ -4833,6 +5081,12 @@ function connectLobbyTelemetrySocket() {
                 }
                 if (data.type === 'BOUNTY_MATCH_STARTED') {
                     launchBountyMatch(data);
+                    return;
+                }
+                if (data.type === 'FAIRPLAY_FLAG_ACK') {
+                    if (data.matchId) fairPlayFlaggedMatches.add(data.matchId);
+                    $('#btn-flag-fairplay').prop('disabled', true).text('🚩 Flagged ✓');
+                    showToast(data.message || 'Match flagged for Fair-Play review.', data.duplicate ? 'info' : 'success', 4500);
                     return;
                 }
                 if (data.type === 'ERROR') {
@@ -5172,6 +5426,16 @@ function handleMatchCompletion(result, reason = '') {
     $('.chess-clock').removeClass('clock-running');
     $('#live-action-controls').addClass('hidden-element');
     $('#post-game-controls').removeClass('hidden-element');
+    injectFairPlayUiElements();
+    if (currentMode !== 'solo' && activeMatchId && !isReplayMode) {
+        const alreadyFlagged = fairPlayFlaggedMatches.has(activeMatchId);
+        $('#btn-flag-fairplay')
+            .removeClass('hidden-element')
+            .prop('disabled', alreadyFlagged)
+            .text(alreadyFlagged ? '🚩 Flagged ✓' : '🚩 Flag Fair-Play');
+    } else {
+        $('#btn-flag-fairplay').addClass('hidden-element');
+    }
     $('#analysis-moves-panel, #analysis-controls').removeClass('hidden-element');
     renderLiveMoveNotation();
 
@@ -5232,7 +5496,9 @@ function resetMatchEnvironment() {
 
     $('#combat-chat-heading').text('💬 Combat Comms');
     $('#chat-text-input').attr('placeholder', 'Transmit message...');
-    $('#challenge-link-display, #spectator-banner, #bounty-match-banner, #spectator-prediction-panel, #gladiator-cut-badge, #tx-status-badge, #engine-best-move-badge, #cube-multiplier-badge').addClass('hidden-element');
+    fairPlayHiddenSince = null;
+    fairPlayBlurredSince = null;
+    $('#challenge-link-display, #spectator-banner, #bounty-match-banner, #spectator-prediction-panel, #gladiator-cut-badge, #tx-status-badge, #engine-best-move-badge, #cube-multiplier-badge, #fairplay-report-card, #btn-flag-fairplay').addClass('hidden-element');
     $('#analysis-eval-gauge').addClass('hidden-eval');
     $('#analysis-controls, #analysis-moves-panel, #post-game-controls').addClass('hidden-element');
     $('#match-settings-box, #live-action-controls').removeClass('hidden-element');
@@ -5735,6 +6001,8 @@ $(document).ready(function () {
 
     loadSettings();
     setupUsernameModalHandlers();
+    bindFairPlayTelemetryListeners();
+    injectFairPlayUiElements();
     connectLobbyTelemetrySocket();
     setInterval(connectLobbyTelemetrySocket, 12000);
     setInterval(() => {
@@ -5761,10 +6029,12 @@ $(document).ready(function () {
 
     $('#btn-flip-board').click(() => { if (board) { board.flip(); reapplyBoardHighlights(); } });
     $('#btn-copy-pgn').click(() => {
+        if (isLiveMultiplayerMatchForTelemetry()) sendFairPlayTelemetry('PGN_COPY', 0);
         navigator.clipboard.writeText(game.pgn() || "No moves played yet.");
         showToast("PGN copied to clipboard!", "success");
     });
     $('#btn-copy-fen').click(() => {
+        if (isLiveMultiplayerMatchForTelemetry()) sendFairPlayTelemetry('FEN_COPY', 0);
         const activeChess = isAnalysisMode ? analysisGame : game;
         navigator.clipboard.writeText(activeChess.fen());
         showToast("FEN copied to clipboard!", "success");
