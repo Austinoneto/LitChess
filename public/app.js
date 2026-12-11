@@ -817,7 +817,17 @@ const ESCROW_ABI_V1 = [
 
 const ESCROW_ABI_V2 = [
     ...SHARED_ABI_ENTRIES,
-    "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerWhite, uint256 wagerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl, bool fundedFromVault, uint8 cubeMultiplier)"
+    "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerWhite, uint256 wagerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl, bool fundedFromVault, uint8 cubeMultiplier)",
+    // V2 Spectator Prediction Pools + 3% Gladiator Cut
+    "function placeSpectatorBet(bytes32 _matchId, uint8 _outcome) external payable",
+    "function predictionPools(bytes32) external view returns (uint256 totalWhite, uint256 totalBlack, uint256 totalDraw, bool locked, bool settled, uint8 winningOutcome)",
+    "function spectatorBets(bytes32, address, uint8) external view returns (uint256)",
+    "function spectatorClaimed(bytes32, address) external view returns (bool)",
+    "function claimSpectatorWinnings(bytes32 _matchId) external",
+    // V2 Custom-FEN Open Position Bounties
+    "function bounties(bytes32) external view returns (bytes32 bountyId, address creator, bytes32 fenHash, uint256 rewardAmount, uint16 minElo, uint8 timeControl, uint64 deadline, bool active, bool claimed, address winner)",
+    "function createPositionBounty(bytes32 _bountyId, bytes32 _fenHash, uint16 _minElo, uint8 _tc, uint64 _deadline) external payable",
+    "function cancelPositionBounty(bytes32 _bountyId) external"
 ];
 
 function getActiveContractAbi() {
@@ -852,6 +862,751 @@ var pendingTakebackSent = false;
 var contractSupportsExtendedTc = false;
 var isSpectator = false;
 var abortFallbackTimer = null;
+
+// V3.5 Spectator Prediction Pools & Custom-FEN Open Position Bounties State
+var activeInitialFen = null;
+var activeBountyMeta = null;
+var currentPredictionPool = null;
+var selectedBetOutcome = 1; // 1 = White, 2 = Black, 3 = Draw
+var mySpectatorBets = { 1: 0, 2: 0, 3: 0, claimed: false };
+var cachedBountiesData = { active: [], claimed: [] };
+var activeBountyDuel = null;
+var bountyDuelCountdownTimer = null;
+var bountyCreatePreviewOrientation = null; // null = auto-match creatorColor, 'w'/'b' = manual flip
+var activeBountyZoomData = null;
+var bountyZoomOrientation = 'w';
+
+const BOUNTY_PRESET_POSITIONS = {
+    marshall: {
+        title: "Ruy Lopez: Marshall Attack (8...d5)",
+        fen: "r1bq1rk1/2p1bppp/p1n2n2/1p1pp3/4P3/1BP2N2/PP1P1PPP/RNBQR1K1 w - - 0 9",
+        creatorColor: "w"
+    },
+    najdorf: {
+        title: "Sicilian Najdorf: Poisoned Pawn",
+        fen: "rnb1kb1r/1p2pppp/p2p1n2/6B1/3NP3/1qN5/PPP1QPPP/R3KB1R w KQkq - 0 9",
+        creatorColor: "b"
+    },
+    kings_gambit: {
+        title: "King's Gambit Accepted (3.Nf3)",
+        fen: "rnbqkbnr/pppp1ppp/8/8/4Pp2/5N2/PPPP2PP/RNBQKB1R b KQkq - 1 3",
+        creatorColor: "w"
+    },
+    evans: {
+        title: "Evans Gambit Declined/Accepted (4.b4 Bxb4)",
+        fen: "r1bqk1nr/pppp1ppp/2n5/2b1p3/1bB1P3/2P2N2/P2P1PPP/RNBQK2R b KQkq - 0 5",
+        creatorColor: "w"
+    },
+    fried_liver: {
+        title: "Fried Liver Attack (6.Nxf7 Kxf7)",
+        fen: "r1bq1b1r/ppp2kpp/2n5/3np3/2B5/5Q2/PPPP1PPP/RNB1K2R b KQ - 1 7",
+        creatorColor: "b"
+    },
+    lucena: {
+        title: "Lucena Rook Endgame Technique",
+        fen: "1K1k4/1P6/8/8/8/8/r7/2R5 w - - 0 1",
+        creatorColor: "b"
+    },
+    philidor: {
+        title: "Philidor Rook Endgame Defense",
+        fen: "4k3/R7/4P3/4K3/8/8/r7/8 b - - 0 1",
+        creatorColor: "b"
+    },
+    q_vs_r: {
+        title: "Queen vs Rook Endgame Test",
+        fen: "4k3/8/4K3/8/8/8/2r5/3Q4 w - - 0 1",
+        creatorColor: "b"
+    }
+};
+
+function ensureBytes32Hex(id) {
+    if (!id) return ethers.constants.HashZero;
+    let s = String(id).trim();
+    if (!s.startsWith('0x')) s = '0x' + s;
+    return ethers.utils.hexZeroPad(s.slice(0, 66), 32);
+}
+
+function resetChessToMatchStart(chessInstance) {
+    if (activeInitialFen) {
+        try {
+            const ok = chessInstance.load(activeInitialFen);
+            if (ok !== false) return;
+        } catch (_) {}
+    }
+    chessInstance.reset();
+}
+
+function normalizeFenInput(raw) {
+    return String(raw || '').trim().replace(/\s+/g, ' ');
+}
+
+function renderMiniFenBoardHtml(fen, orientation = 'w', showCoords = true) {
+    try {
+        const c = new Chess();
+        const loaded = c.load(normalizeFenInput(fen));
+        if (loaded === false) return '';
+
+        const boardArr = c.board();
+        const inCheck = c.in_check();
+        const turnColor = c.turn();
+        const isBlackBottom = orientation === 'b';
+        const files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+
+        let html = '';
+        for (let vr = 0; vr < 8; vr++) {
+            const r = isBlackBottom ? (7 - vr) : vr;
+            for (let vc = 0; vc < 8; vc++) {
+                const col = isBlackBottom ? (7 - vc) : vc;
+                const isLight = (r + col) % 2 === 0;
+                const piece = boardArr[r][col];
+                const isCheckedKing = inCheck && piece && piece.type === 'k' && piece.color === turnColor;
+
+                let sqClasses = 'mini-sq ' + (isLight ? 'mini-sq-light' : 'mini-sq-dark');
+                if (isCheckedKing) sqClasses += ' mini-sq-check';
+
+                let inner = '';
+                if (showCoords && vc === 0) {
+                    inner += `<span class="mini-coord-rank">${8 - r}</span>`;
+                }
+                if (showCoords && vr === 7) {
+                    inner += `<span class="mini-coord-file">${files[col]}</span>`;
+                }
+                if (piece) {
+                    const code = piece.color + piece.type.toUpperCase();
+                    inner += `<img src="${getPieceThemeUrl(code)}" alt="${code}" loading="lazy" />`;
+                }
+                html += `<div class="${sqClasses}">${inner}</div>`;
+            }
+        }
+        return html;
+    } catch (_) {
+        return '';
+    }
+}
+
+function updateBountyCreatePreview(validFenArg = undefined) {
+    const fen = validFenArg !== undefined ? validFenArg : normalizeFenInput($('#bounty-fen-input').val());
+    const wrap = $('#bounty-create-preview-wrap');
+    if (!fen) {
+        wrap.addClass('hidden-element');
+        return;
+    }
+    try {
+        const c = new Chess();
+        if (c.load(fen) === false || c.game_over()) {
+            wrap.addClass('hidden-element');
+            return;
+        }
+        const creatorCol = $('#bounty-creator-color').val() === 'b' ? 'b' : 'w';
+        const orient = bountyCreatePreviewOrientation || creatorCol;
+        const boardHtml = renderMiniFenBoardHtml(fen, orient, true);
+        if (!boardHtml) {
+            wrap.addClass('hidden-element');
+            return;
+        }
+        $('#bounty-create-mini-board').html(boardHtml);
+        const turnStr = c.turn() === 'w' ? '♔ White to move' : '♚ Black to move';
+        const checkStr = c.in_check() ? ' • ⚠️ Check!' : '';
+        const roleLabel = orient === creatorCol ? 'Defender — You' : 'Challenger View';
+        $('#bounty-preview-turn').text(`${turnStr}${checkStr}`);
+        $('#bounty-preview-orient').text(`Viewing as ${orient === 'w' ? 'White' : 'Black'} (${roleLabel})`);
+        wrap.removeClass('hidden-element');
+    } catch (_) {
+        wrap.addClass('hidden-element');
+    }
+}
+
+function openBountyZoomModal(bountyObj) {
+    if (!bountyObj || !bountyObj.fen) return;
+    activeBountyZoomData = bountyObj;
+    const myAddr = userWalletAddress ? userWalletAddress.toLowerCase() : null;
+    const isMine = myAddr && bountyObj.creator === myAddr;
+    const creatorCol = bountyObj.creatorColor === 'b' ? 'b' : 'w';
+    bountyZoomOrientation = isMine ? creatorCol : (creatorCol === 'w' ? 'b' : 'w');
+
+    renderBountyZoomBoard();
+    $('#bounty-zoom-modal').removeClass('hidden-element');
+}
+
+function renderBountyZoomBoard() {
+    const b = activeBountyZoomData;
+    if (!b) return;
+    const myAddr = userWalletAddress ? userWalletAddress.toLowerCase() : null;
+    const isMine = myAddr && b.creator === myAddr;
+    const status = (b.creatorPresence && b.creatorPresence.status) || 'offline';
+    const canChallenge = !isMine && (status === 'online' || status === 'away') && b.active && !b.claimed;
+    const turnStr = b.turn === 'b' ? 'Black to move' : 'White to move';
+
+    $('#bounty-zoom-title').text(`🎯 ${b.title || 'Position Bounty'} (${Number(b.rewardEth || 0)} zkLTC)`);
+    $('#bounty-zoom-sub').text(
+        `By ${b.creatorName || 'Player'} • Viewing as ${bountyZoomOrientation === 'w' ? 'White' : 'Black'} • ${turnStr}`
+    );
+    $('#bounty-zoom-board').html(renderMiniFenBoardHtml(b.fen, bountyZoomOrientation, true));
+    $('#bounty-zoom-fen').text(b.fen);
+    $('#btn-bounty-zoom-challenge').toggleClass('hidden-element', !canChallenge);
+}
+
+function validateBountyFenInput() {
+    const raw = normalizeFenInput($('#bounty-fen-input').val());
+    const statusEl = $('#bounty-fen-status');
+    if (!raw) {
+        statusEl.removeClass('valid invalid').text('Enter or pick a preset FEN to validate.');
+        updateBountyCreatePreview(null);
+        return null;
+    }
+    try {
+        const testChess = new Chess();
+        const ok = testChess.load(raw);
+        if (ok === false) {
+            statusEl.removeClass('valid').addClass('invalid').text('❌ Invalid FEN string — check ranks, castling, and side-to-move fields.');
+            updateBountyCreatePreview(null);
+            return null;
+        }
+        if (testChess.game_over()) {
+            statusEl.removeClass('valid').addClass('invalid').text('❌ Position is already checkmate, stalemate, or drawn.');
+            updateBountyCreatePreview(null);
+            return null;
+        }
+        const sideText = testChess.turn() === 'w' ? 'White to move' : 'Black to move';
+        statusEl.removeClass('invalid').addClass('valid').text(`✅ Valid playable FEN (${sideText})`);
+        updateBountyCreatePreview(raw);
+        return raw;
+    } catch (_) {
+        statusEl.removeClass('valid').addClass('invalid').text('❌ Invalid FEN syntax.');
+        updateBountyCreatePreview(null);
+        return null;
+    }
+}
+
+// ============================================================================
+// 4C. SPECTATOR PREDICTION POOLS (+ 3% GLADIATOR CUT) CONTROLLER
+// ============================================================================
+function updateSelectedOutcomeButtonLabel() {
+    const labels = { 1: 'White', 2: 'Black', 3: 'Draw' };
+    $('.spec-outcome-card').removeClass('selected');
+    $(`.spec-outcome-card[data-outcome="${selectedBetOutcome}"]`).addClass('selected');
+    $('#btn-place-spec-bet').text(`🎲 Stake Prediction (${labels[selectedBetOutcome] || 'White'})`);
+}
+
+async function refreshUserSpectatorBets(matchId) {
+    mySpectatorBets = { 1: 0, 2: 0, 3: 0, claimed: false };
+    if (!matchId || !userWalletAddress || !chessContractInstance || !contractSupportsV2Vault) {
+        renderUserSpectatorBetsUI();
+        return;
+    }
+    try {
+        const cleanId = ensureBytes32Hex(matchId);
+        const [bW, bB, bD, claimed] = await Promise.all([
+            chessContractInstance.spectatorBets(cleanId, userWalletAddress, 1),
+            chessContractInstance.spectatorBets(cleanId, userWalletAddress, 2),
+            chessContractInstance.spectatorBets(cleanId, userWalletAddress, 3),
+            chessContractInstance.spectatorClaimed(cleanId, userWalletAddress)
+        ]);
+        mySpectatorBets = {
+            1: Number(ethers.utils.formatEther(bW || 0)),
+            2: Number(ethers.utils.formatEther(bB || 0)),
+            3: Number(ethers.utils.formatEther(bD || 0)),
+            claimed: Boolean(claimed)
+        };
+    } catch (_) {}
+    renderUserSpectatorBetsUI();
+}
+
+function renderUserSpectatorBetsUI() {
+    const strip = $('#spec-my-bets-strip');
+    const claimBtn = $('#btn-claim-spec-winnings');
+    const parts = [];
+    if (mySpectatorBets[1] > 0) parts.push(`White: ${mySpectatorBets[1].toFixed(3)} zkLTC`);
+    if (mySpectatorBets[3] > 0) parts.push(`Draw: ${mySpectatorBets[3].toFixed(3)} zkLTC`);
+    if (mySpectatorBets[2] > 0) parts.push(`Black: ${mySpectatorBets[2].toFixed(3)} zkLTC`);
+
+    if (parts.length === 0) {
+        strip.addClass('hidden-element').empty();
+        claimBtn.addClass('hidden-element');
+        return;
+    }
+
+    const totalMyBets = mySpectatorBets[1] + mySpectatorBets[2] + mySpectatorBets[3];
+    strip.removeClass('hidden-element').html(
+        `<strong>Your Predictions:</strong> ${parts.join(' • ')}${mySpectatorBets.claimed ? ' <span style="color:#34d399;">(Claimed ✓)</span>' : ''}`
+    );
+
+    const pool = currentPredictionPool;
+    if (pool && pool.settled && !mySpectatorBets.claimed) {
+        const winOut = Number(pool.winningOutcome || 0);
+        if (winOut === 0 && totalMyBets > 0) {
+            claimBtn.text(`💰 Claim Bet Refund (${totalMyBets.toFixed(3)} zkLTC)`).removeClass('hidden-element').prop('disabled', false);
+            return;
+        }
+        if (winOut > 0 && mySpectatorBets[winOut] > 0) {
+            const sideTotals = { 1: pool.totalWhiteEth, 2: pool.totalBlackEth, 3: pool.totalDrawEth };
+            const dist = pool.totalPoolEth * (1 - ((pool.gladiatorCutBps || 300) + (pool.spectatorFeeBps || 200)) / 10000);
+            const estPayout = sideTotals[winOut] > 0 ? (mySpectatorBets[winOut] * dist) / sideTotals[winOut] : 0;
+            claimBtn.text(`💰 Claim Winnings (~${estPayout.toFixed(4)} zkLTC)`).removeClass('hidden-element').prop('disabled', false);
+            return;
+        }
+    }
+    claimBtn.addClass('hidden-element');
+}
+
+function renderPredictionPoolUI(pool) {
+    currentPredictionPool = pool || null;
+
+    // Show live Gladiator Cut badge for competing players in paid V2 matches whenever bets exist
+    if (!isSpectator) {
+        $('#spectator-prediction-panel').addClass('hidden-element');
+        if (isMatchActive && isPaidMode && contractSupportsV2Vault && pool && pool.totalPoolEth > 0) {
+            $('#gladiator-cut-badge')
+                .text(`🏟️ Pool: ${pool.totalPoolEth.toFixed(3)} (+${pool.gladiatorCutEth.toFixed(4)} Cut)`)
+                .removeClass('hidden-element');
+        } else {
+            $('#gladiator-cut-badge').addClass('hidden-element');
+        }
+        return;
+    }
+
+    // Spectators watching a paid V2 match get the interactive Prediction Pool panel
+    const showPanel = isSpectator && isPaidMode && contractSupportsV2Vault && !!activeMatchId;
+    $('#spectator-prediction-panel').toggleClass('hidden-element', !showPanel);
+    $('#gladiator-cut-badge').addClass('hidden-element');
+    if (!showPanel) return;
+
+    const p = pool || {
+        totalWhiteEth: 0,
+        totalBlackEth: 0,
+        totalDrawEth: 0,
+        totalPoolEth: 0,
+        gladiatorCutEth: 0,
+        gladiatorCutBps: 300,
+        spectatorFeeBps: 200,
+        locked: false,
+        settled: false,
+        winningOutcome: 0
+    };
+
+    const total = Number(p.totalPoolEth || 0);
+    const feeFrac = ((p.gladiatorCutBps || 300) + (p.spectatorFeeBps || 200)) / 10000;
+    const dist = total * (1 - feeFrac);
+    const fmtOdds = (side) => (total > 0 && side > 0) ? `${(dist / side).toFixed(2)}x` : '—';
+
+    $('#spec-pool-total-eth').text(`${total.toFixed(3)} zkLTC`);
+    $('#spec-pool-gladiator-eth').text(`${Number(p.gladiatorCutEth || 0).toFixed(4)} zkLTC`);
+
+    $('#spec-odds-w').text(fmtOdds(p.totalWhiteEth));
+    $('#spec-odds-d').text(fmtOdds(p.totalDrawEth));
+    $('#spec-odds-b').text(fmtOdds(p.totalBlackEth));
+
+    $('#spec-pot-w').text(`${Number(p.totalWhiteEth || 0).toFixed(3)} zkLTC`);
+    $('#spec-pot-d').text(`${Number(p.totalDrawEth || 0).toFixed(3)} zkLTC`);
+    $('#spec-pot-b').text(`${Number(p.totalBlackEth || 0).toFixed(3)} zkLTC`);
+
+    $('.spec-outcome-card').removeClass('winner-outcome');
+    if (p.settled && p.winningOutcome > 0) {
+        $(`.spec-outcome-card[data-outcome="${p.winningOutcome}"]`).addClass('winner-outcome');
+    }
+
+    const badge = $('#spec-pool-status-badge').removeClass('spec-pool-status-open spec-pool-status-locked spec-pool-status-settled');
+    const isMoveLocked = game.history().length >= 20;
+    const bettingClosed = p.settled || p.locked || isMoveLocked || gameResultSettled;
+
+    if (p.settled) {
+        const outcomeNames = { 0: 'Refunded', 1: 'White Won', 2: 'Black Won', 3: 'Draw' };
+        badge.addClass('spec-pool-status-settled').text(`✅ Settled (${outcomeNames[p.winningOutcome] || 'Done'})`);
+    } else if (p.locked || isMoveLocked) {
+        badge.addClass('spec-pool-status-locked').text('🔒 Locked (Move 10)');
+    } else {
+        badge.addClass('spec-pool-status-open').text('🟢 Open (Locks Move 10)');
+    }
+
+    $('#spec-bet-controls').toggleClass('hidden-element', bettingClosed);
+    updateSelectedOutcomeButtonLabel();
+    renderUserSpectatorBetsUI();
+}
+
+async function placeSpectatorPredictionBet() {
+    if (!isSpectator || !activeMatchId || !isPaidMode || !contractSupportsV2Vault) return;
+    if (!userWalletAddress || !chessContractInstance) {
+        showToast("Connect your Web3 wallet first to stake a prediction.", "warn");
+        await connectWeb3Wallet();
+        if (!userWalletAddress || !chessContractInstance) return;
+    }
+    const amt = normalizeStake($('#spec-bet-amount-input').val());
+    if (!amt) { showToast("Enter a valid prediction stake (max 5 zkLTC).", "error"); return; }
+
+    try {
+        $('#btn-place-spec-bet').prop('disabled', true).text("Confirming Bet...");
+        const cleanId = ensureBytes32Hex(activeMatchId);
+        const tx = await chessContractInstance.placeSpectatorBet(cleanId, selectedBetOutcome, {
+            value: ethers.utils.parseEther(amt)
+        });
+        showToast(`Staking ${amt} zkLTC prediction on LitVM...`, "info");
+        await tx.wait();
+        showToast(`🎲 Prediction locked! 3% Gladiator Cut routed to players.`, "success");
+        if (p2pSocket && p2pSocket.readyState === WebSocket.OPEN) {
+            p2pSocket.send(JSON.stringify({ type: 'SPECTATOR_BET_PLACED', matchId: activeMatchId }));
+        }
+        await refreshUserSpectatorBets(activeMatchId);
+    } catch (err) {
+        showToast("Prediction bet failed: " + (err.reason || err.message), "error");
+    } finally {
+        $('#btn-place-spec-bet').prop('disabled', false);
+        updateSelectedOutcomeButtonLabel();
+    }
+}
+
+async function claimSpectatorPoolWinnings() {
+    if (!activeMatchId || !chessContractInstance || !userWalletAddress) return;
+    try {
+        $('#btn-claim-spec-winnings').prop('disabled', true).text("Claiming...");
+        const cleanId = ensureBytes32Hex(activeMatchId);
+        const tx = await chessContractInstance.claimSpectatorWinnings(cleanId);
+        showToast("Claiming prediction pool payout from LitVM Escrow...", "info");
+        await tx.wait();
+        showToast("💰 Prediction payout claimed to your wallet!", "success");
+        await refreshUserSpectatorBets(activeMatchId);
+        await checkClaimablePayoutBalance(true);
+    } catch (err) {
+        showToast("Claim failed: " + (err.reason || err.message), "error");
+        $('#btn-claim-spec-winnings').prop('disabled', false);
+    }
+}
+
+// ============================================================================
+// 4D. CUSTOM-FEN OPEN POSITION BOUNTIES CONTROLLER
+// ============================================================================
+function openBountiesModal() {
+    $('#bounties-v1-notice').toggleClass('hidden-element', contractSupportsV2Vault);
+    $('#btn-submit-bounty').prop('disabled', !contractSupportsV2Vault);
+    $('#bounties-modal').removeClass('hidden-element');
+    if (lobbySocket && lobbySocket.readyState === WebSocket.OPEN) {
+        lobbySocket.send(JSON.stringify({ type: 'GET_BOUNTIES' }));
+    } else {
+        connectLobbyTelemetrySocket();
+    }
+    renderBountiesList(cachedBountiesData);
+}
+
+function switchBountiesTab(tab) {
+    const isCreate = tab === 'create';
+    $('#bounty-tab-browse').toggleClass('active', !isCreate);
+    $('#bounty-tab-create').toggleClass('active', isCreate);
+    $('#bounty-pane-browse').toggleClass('hidden-element', isCreate);
+    $('#bounty-pane-create').toggleClass('hidden-element', !isCreate);
+}
+
+function formatExpiryRemaining(deadlineSec) {
+    const rem = Math.max(0, Number(deadlineSec || 0) - Math.floor(Date.now() / 1000));
+    if (rem <= 0) return 'Expired';
+    if (rem < 3600) return `${Math.ceil(rem / 60)}m left`;
+    if (rem < 86400) return `${Math.floor(rem / 3600)}h left`;
+    return `${Math.floor(rem / 86400)}d left`;
+}
+
+function renderBountiesList(bountiesData) {
+    cachedBountiesData = bountiesData || { active: [], claimed: [] };
+    const active = cachedBountiesData.active || [];
+    const claimed = cachedBountiesData.claimed || [];
+
+    $('#bounties-count-pill-home').text(active.length).toggleClass('hidden-element', active.length === 0);
+
+    const activeBox = $('#bounties-active-list').empty();
+    if (active.length === 0) {
+        activeBox.html('<div class="social-empty-state">No open Position Bounties right now. Click "+ Post Position Bounty" to lock the first custom-FEN reward!</div>');
+    } else {
+        const myAddr = userWalletAddress ? userWalletAddress.toLowerCase() : null;
+        active.forEach((b) => {
+            const isMine = myAddr && b.creator === myAddr;
+            const status = (b.creatorPresence && b.creatorPresence.status) || 'offline';
+            const statusBadge = status === 'online'
+                ? '<span style="color:#34d399; font-weight:700;">● Creator Online</span>'
+                : (status === 'in_match'
+                    ? '<span style="color:#60a5fa; font-weight:700;">⚔️ In Match</span>'
+                    : '<span style="color:#64748b;">● Creator Offline</span>');
+            const sideText = b.creatorColor === 'b' ? 'Defends Black' : 'Defends White';
+            const turnText = b.turn === 'b' ? 'Black to move' : 'White to move';
+            const eloGateText = b.minElo > 0 ? `Min ${b.minElo} Elo` : 'Open to All Elo';
+
+            let actionBtn = '';
+            if (isMine) {
+                actionBtn = `<button type="button" class="btn-warning btn-cancel-bounty" data-bounty-id="${sanitizeHTML(b.bountyId)}" style="padding:6px 12px; font-size:11.5px;">🗑 Cancel &amp; Refund</button>`;
+            } else {
+                const canChallenge = status === 'online' || status === 'away';
+                actionBtn = `<button type="button" class="btn-cta-launch btn-challenge-bounty" data-bounty-id="${sanitizeHTML(b.bountyId)}" ${canChallenge ? '' : 'disabled'} style="width:auto; padding:6px 14px; font-size:11.5px;">${canChallenge ? '⚔️ Challenge Bounty' : 'Creator Offline'}</button>`;
+            }
+
+            const previewOrient = isMine ? (b.creatorColor === 'b' ? 'b' : 'w') : (b.creatorColor === 'b' ? 'w' : 'b');
+            const previewCaption = isMine
+                ? `Your side: ${previewOrient === 'w' ? 'White' : 'Black'}`
+                : `You play ${previewOrient === 'w' ? 'White' : 'Black'} • 🔍 Zoom`;
+            const miniBoardHtml = renderMiniFenBoardHtml(b.fen, previewOrient, false);
+
+            activeBox.append(`
+                <div class="bounty-card">
+                    <div class="bounty-card-top">
+                        <div class="bounty-card-title">🎯 ${sanitizeHTML(b.title)}</div>
+                        <span class="bounty-reward-pill">${Number(b.rewardEth || 0)} zkLTC</span>
+                    </div>
+                    <div class="bounty-card-body">
+                        <div class="bounty-mini-wrap">
+                            <div class="mini-fen-board mini-fen-board-sm btn-zoom-bounty" data-bounty-id="${sanitizeHTML(b.bountyId)}" title="Click to inspect full position">${miniBoardHtml}</div>
+                            <span class="bounty-mini-caption">${previewCaption}</span>
+                        </div>
+                        <div class="bounty-card-details">
+                            <div class="bounty-meta-row">
+                                <span>By <strong>${sanitizeHTML(b.creatorName || 'Player')}</strong></span>
+                                <span>• ${statusBadge}</span>
+                                <span>• ${sideText}</span>
+                                <span>• ${sanitizeHTML(String(b.timeControl || 'blitz').toUpperCase())}</span>
+                                <span>• ${eloGateText}</span>
+                                <span>• ⏳ ${formatExpiryRemaining(b.deadline)}</span>
+                            </div>
+                            <div class="bounty-fen-chip" title="Custom Starting FEN">${sanitizeHTML(b.fen)} <span style="color:#94a3b8;">(${turnText})</span></div>
+                            <div class="bounty-card-actions">
+                                <button type="button" class="btn-util btn-copy-bounty-fen" data-fen="${sanitizeHTML(b.fen)}">📋 Copy FEN</button>
+                                ${actionBtn}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `);
+        });
+    }
+
+    const claimedSec = $('#bounties-claimed-section');
+    const claimedBox = $('#bounties-claimed-list').empty();
+    if (claimed.length === 0) {
+        claimedSec.addClass('hidden-element');
+    } else {
+        claimedSec.removeClass('hidden-element');
+        claimed.forEach((b) => {
+            claimedBox.append(`
+                <div class="bounty-card bounty-card-claimed">
+                    <div class="bounty-card-top">
+                        <div class="bounty-card-title" style="font-size:12px;">🏆 ${sanitizeHTML(b.title)}</div>
+                        <span class="bounty-reward-pill" style="font-size:11px; border-color:#10b981; color:#34d399;">${Number(b.rewardEth || 0)} zkLTC Claimed</span>
+                    </div>
+                    <div class="bounty-meta-row">
+                        <span>Claimed by <strong>${sanitizeHTML(b.winnerName || 'Challenger')}</strong> vs ${sanitizeHTML(b.creatorName || 'Creator')}</span>
+                    </div>
+                </div>
+            `);
+        });
+    }
+}
+
+async function handleCreatePositionBounty() {
+    if (!contractSupportsV2Vault) {
+        showToast("Position Bounties require LitChessEscrowV2.", "warn");
+        return;
+    }
+    if (!userWalletAddress || !chessContractInstance || !signer) {
+        showToast("Connect your Web3 wallet first to post a Position Bounty.", "warn");
+        await connectWeb3Wallet();
+        if (!userWalletAddress || !chessContractInstance) return;
+    }
+    const validFen = validateBountyFenInput();
+    if (!validFen) {
+        showToast("Please enter a valid playable FEN position.", "error");
+        return;
+    }
+    const title = $('#bounty-title-input').val().trim() || 'Custom Position Challenge';
+    const creatorColor = $('#bounty-creator-color').val() === 'b' ? 'b' : 'w';
+    const tcName = $('#bounty-tc-select').val() || 'blitz';
+    const tcVal = getTimeControlValueForName(tcName);
+    const reward = normalizeStake($('#bounty-reward-input').val());
+    if (!reward) {
+        showToast("Enter a valid bounty reward (max 5 zkLTC).", "error");
+        return;
+    }
+    const minElo = Math.max(0, Math.min(3000, parseInt($('#bounty-min-elo-input').val() || '0', 10) || 0));
+    const durationSec = parseInt($('#bounty-duration-select').val() || '604800', 10);
+    const deadline = Math.floor(Date.now() / 1000) + durationSec;
+
+    const bountyId = "0x" + Array.from(crypto.getRandomValues(new Uint8Array(32)))
+        .map(b => b.toString(16).padStart(2, '0')).join('');
+    const fenHash = ethers.utils.id(validFen);
+
+    try {
+        $('#btn-submit-bounty').prop('disabled', true).text("Locking Bounty On-Chain...");
+        await getOrCreateDelegatedSession(userWalletAddress, signer);
+        const tx = await chessContractInstance.createPositionBounty(
+            bountyId,
+            fenHash,
+            minElo,
+            tcVal,
+            deadline,
+            { value: ethers.utils.parseEther(reward) }
+        );
+        showToast(`Locking ${reward} zkLTC Position Bounty on LitVM...`, "info");
+        await tx.wait();
+
+        if (lobbySocket && lobbySocket.readyState === WebSocket.OPEN) {
+            lobbySocket.send(JSON.stringify({
+                type: 'BOUNTY_REGISTER',
+                bountyId,
+                fen: validFen,
+                title,
+                creatorColor
+            }));
+        }
+        showToast(`🎯 Position Bounty "${title}" (${reward} zkLTC) locked on-chain!`, "success");
+        switchBountiesTab('browse');
+    } catch (err) {
+        showToast("Failed to post Position Bounty: " + (err.reason || err.message), "error");
+    } finally {
+        $('#btn-submit-bounty').prop('disabled', false).text("🔒 Lock Position Bounty On-Chain");
+    }
+}
+
+async function handleCancelPositionBounty(bountyId, btnEl) {
+    if (!bountyId || !chessContractInstance || !userWalletAddress) return;
+    const $btn = btnEl ? $(btnEl) : null;
+    try {
+        if ($btn) $btn.prop('disabled', true).text("Refunding...");
+        const tx = await chessContractInstance.cancelPositionBounty(ensureBytes32Hex(bountyId));
+        showToast("Cancelling Position Bounty & refunding reward...", "info");
+        await tx.wait();
+        if (lobbySocket && lobbySocket.readyState === WebSocket.OPEN) {
+            lobbySocket.send(JSON.stringify({ type: 'BOUNTY_CANCEL', bountyId }));
+        }
+        showToast("Position Bounty cancelled and zkLTC refunded in full!", "success");
+    } catch (err) {
+        showToast("Cancel bounty failed: " + (err.reason || err.message), "error");
+        if ($btn) $btn.prop('disabled', false).text("🗑 Cancel & Refund");
+    }
+}
+
+function handleChallengePositionBounty(bountyId) {
+    if (!userWalletAddress) {
+        showToast("Connect your Web3 wallet to challenge a Position Bounty.", "warn");
+        connectWeb3Wallet();
+        return;
+    }
+    if (isMatchActive && !gameResultSettled && !isSpectator) {
+        showToast("Finish your current match before challenging a bounty.", "warn");
+        return;
+    }
+    if (!lobbySocket || lobbySocket.readyState !== WebSocket.OPEN) {
+        showToast("Connecting to bounty network...", "warn");
+        connectLobbyTelemetrySocket();
+        return;
+    }
+    lobbySocket.send(JSON.stringify({ type: 'BOUNTY_CHALLENGE_REQUEST', bountyId }));
+    $('#bounties-modal').addClass('hidden-element');
+}
+
+function clearBountyDuelBanner() {
+    if (bountyDuelCountdownTimer) {
+        clearInterval(bountyDuelCountdownTimer);
+        bountyDuelCountdownTimer = null;
+    }
+    activeBountyDuel = null;
+    $('#bounty-duel-banner').addClass('hidden-element').empty();
+}
+
+function renderBountyDuelBanner(data, mode) {
+    clearBountyDuelBanner();
+    activeBountyDuel = { ...data, mode };
+    const banner = $('#bounty-duel-banner').removeClass('hidden-element');
+
+    if (mode === 'incoming') {
+        EventBus.emit('notification');
+        banner.html(`
+            <div class="challenge-banner-row">
+                <div>
+                    <div class="challenge-banner-title">🎯 Bounty Challenger: ${sanitizeHTML(data.challengerName)} (${data.challengerElo || 2000} Elo)</div>
+                    <div class="challenge-banner-sub">"${sanitizeHTML(data.bountyTitle)}" • 💰 ${Number(data.rewardEth || 0)} zkLTC • ${sanitizeHTML(String(data.timeControl || 'blitz').toUpperCase())}</div>
+                </div>
+                <span id="bounty-duel-timer" class="challenge-countdown-pill">60s</span>
+            </div>
+            <div class="challenge-banner-actions">
+                <button type="button" id="btn-bounty-duel-accept" class="btn-cta-launch">⚔️ Defend Bounty</button>
+                <button type="button" id="btn-bounty-duel-decline" class="btn-danger">Decline</button>
+            </div>
+        `);
+    } else {
+        banner.html(`
+            <div class="challenge-banner-row">
+                <div>
+                    <div class="challenge-banner-title">🎯 Bounty Challenge Sent to ${sanitizeHTML(data.creatorName)}</div>
+                    <div class="challenge-banner-sub">"${sanitizeHTML(data.bountyTitle)}" (${Number(data.rewardEth || 0)} zkLTC) — Waiting for creator...</div>
+                </div>
+                <span id="bounty-duel-timer" class="challenge-countdown-pill">60s</span>
+            </div>
+            <div class="challenge-banner-actions">
+                <button type="button" id="btn-bounty-duel-cancel" class="btn-warning">Cancel Request</button>
+            </div>
+        `);
+    }
+
+    const tick = () => {
+        const left = Math.max(0, Math.ceil((Number(data.expiresAt || 0) - Date.now()) / 1000));
+        $('#bounty-duel-timer').text(`${left}s`);
+        if (left <= 0) clearBountyDuelBanner();
+    };
+    tick();
+    bountyDuelCountdownTimer = setInterval(tick, 500);
+}
+
+function launchBountyMatch(data) {
+    if (!data || !data.matchId || !data.initialFen) return;
+    clearBountyDuelBanner();
+    $('#bounties-modal').addClass('hidden-element');
+    resetMatchEnvironment();
+
+    currentMode = '2p';
+    isPaidMode = false;
+    isVaultMatch = false;
+    activeInitialFen = data.initialFen;
+    activeBountyMeta = {
+        bountyId: data.bountyId,
+        title: data.bountyTitle,
+        rewardEth: data.bountyRewardEth,
+        creator: data.bountyCreator,
+        challenger: data.bountyChallenger
+    };
+
+    $('#toggle-paid-mode').prop('checked', false);
+    $('#staking-ui-container').addClass('disabled-ui');
+    if (data.timeControl && timeControlLimits[data.timeControl]) {
+        $('#time-control-select').val(data.timeControl);
+    }
+    setupUIPerMode();
+    resetClocksToSelectedFormat();
+
+    $('#home-view-container').addClass('hidden-element');
+    $('#arena-app-wrapper').removeClass('hidden-element');
+    if (board === null) initChessboard();
+    else board.resize();
+
+    activeMatchId = data.matchId;
+    myAssignedColor = data.color || 'w';
+    opponentUsername = data.opponentName || 'Opponent';
+    opponentWallet = data.opponentWallet || null;
+    isSpectator = false;
+    isReplayMode = false;
+
+    resetChessToMatchStart(game);
+    resetChessToMatchStart(analysisGame);
+    board.orientation(myAssignedColor === 'w' ? 'white' : 'black');
+    board.position(game.fen(), false);
+    reapplyBoardHighlights();
+    updateProfileRatingsDisplay();
+    updateCapturedPiecesAndMaterial();
+    updateFloatingControls();
+
+    const isChallenger = userWalletAddress && data.bountyChallenger && userWalletAddress.toLowerCase() === data.bountyChallenger.toLowerCase();
+    $('#bounty-match-banner')
+        .text(`🎯 POSITION BOUNTY (${Number(data.bountyRewardEth || 0)} zkLTC): "${data.bountyTitle}" — ${isChallenger ? 'Win to Claim On-Chain!' : 'Win or Draw to Defend!'}`)
+        .removeClass('hidden-element');
+
+    $('#match-settings-box').addClass('hidden-element');
+    $('#btn-find-match').prop('disabled', true).text("Bounty Match Active");
+
+    establishP2PConnection(activeMatchId, false);
+    saveGameState();
+    showToast(`🎯 Custom-FEN Position Bounty live! You are ${myAssignedColor === 'w' ? 'WHITE' : 'BLACK'}.`, "success", 4500);
+}
 
 // ============================================================================
 // 4B. NON-CUSTODIAL SESSION VAULT CONTROLLER
@@ -1136,6 +1891,13 @@ function applyPieceTheme(theme) {
         });
         reapplyBoardHighlights();
     }
+    if (!$('#bounties-modal').hasClass('hidden-element')) {
+        renderBountiesList(cachedBountiesData);
+        updateBountyCreatePreview();
+    }
+    if (!$('#bounty-zoom-modal').hasClass('hidden-element')) {
+        renderBountyZoomBoard();
+    }
 }
 
 function loadSettings() {
@@ -1413,7 +2175,7 @@ function renderLiveMoveNotation() {
 }
 
 function displayHistoricalMoveIndex() {
-    analysisGame.reset();
+    resetChessToMatchStart(analysisGame);
     let lastMoveObj = null;
     for (let i = 0; i <= analysisCurrentIndex && i < analysisMovesList.length; i++) {
         lastMoveObj = analysisGame.move(analysisMovesList[i]);
@@ -1642,6 +2404,8 @@ function saveGameState() {
         myUsername,
         opponentUsername,
         opponentWallet,
+        initialFen: activeInitialFen,
+        bountyMeta: activeBountyMeta,
         localClientId
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -1681,8 +2445,15 @@ function restoreGameState() {
         if (state.opponentWallet) opponentWallet = state.opponentWallet;
         if (state.opponentRatings) opponentRatings = state.opponentRatings;
 
+        activeInitialFen = state.initialFen || null;
+        activeBountyMeta = state.bountyMeta || null;
         if (state.pgn) game.load_pgn(state.pgn);
         else if (state.fen) game.load(state.fen);
+        if (activeBountyMeta && activeBountyMeta.title) {
+            $('#bounty-match-banner')
+                .text(`🎯 POSITION BOUNTY (${Number(activeBountyMeta.rewardEth || 0)} zkLTC): "${activeBountyMeta.title}"`)
+                .removeClass('hidden-element');
+        }
 
         $('#home-view-container').addClass('hidden-element');
         $('#arena-app-wrapper').removeClass('hidden-element');
@@ -3236,6 +4007,29 @@ function handleStandardP2PMessage(data, isRestored = false) {
         return;
     }
 
+    if (data.type === 'PREDICTION_POOL_UPDATE') {
+        renderPredictionPoolUI(data.pool);
+        if (isSpectator && data.matchId) refreshUserSpectatorBets(data.matchId);
+        return;
+    }
+
+    if (data.type === 'BOUNTY_CLAIMED') {
+        const iWonBounty = userWalletAddress && data.winnerWallet && userWalletAddress.toLowerCase() === data.winnerWallet.toLowerCase();
+        const msg = iWonBounty
+            ? `🏆 BOUNTY CLAIMED! ${Number(data.rewardEth || 0)} zkLTC paid out for "${data.bountyTitle}"!`
+            : `🎯 Position Bounty "${data.bountyTitle}" (${Number(data.rewardEth || 0)} zkLTC) claimed by ${data.winnerName}!`;
+        appendSystemMessage(msg, false);
+        showToast(msg, iWonBounty ? "success" : "info", 6000);
+        return;
+    }
+
+    if (data.type === 'BOUNTY_DEFENDED') {
+        const msg = `🛡️ Position Bounty "${data.bountyTitle}" (${Number(data.rewardEth || 0)} zkLTC) successfully defended — remains live on the Bounty Board!`;
+        appendSystemMessage(msg, false);
+        showToast(msg, "info", 5000);
+        return;
+    }
+
     if (data.type === 'SPECTATOR_MODE') {
         if (data.sessionId) mySessionId = data.sessionId;
         enterSpectatorMode();
@@ -3357,7 +4151,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
         clearSquareSelection();
 
         if (Array.isArray(data.moves)) {
-            game.reset();
+            resetChessToMatchStart(game);
             for (const m of data.moves) game.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
             board.position(game.fen(), false);
             if (data.moves.length > 0) {
@@ -3461,14 +4255,35 @@ function handleStandardP2PMessage(data, isRestored = false) {
             break;
 
         case 'GAME_STATE':
+            if (data.initialFen) {
+                activeInitialFen = data.initialFen;
+            }
+            if (typeof data.isPaidMode === 'boolean') {
+                isPaidMode = data.isPaidMode;
+            }
+            if (data.bountyId) {
+                activeBountyMeta = {
+                    bountyId: data.bountyId,
+                    title: data.bountyTitle || 'Position Bounty',
+                    rewardEth: data.bountyRewardEth || 0,
+                    creator: data.bountyCreator || null,
+                    challenger: data.bountyChallenger || null
+                };
+                $('#bounty-match-banner')
+                    .text(`🎯 POSITION BOUNTY (${Number(data.bountyRewardEth || 0)} zkLTC): "${data.bountyTitle || 'Custom FEN'}"`)
+                    .removeClass('hidden-element');
+            }
             if (Array.isArray(data.moves)) {
-                game.reset();
+                resetChessToMatchStart(game);
                 for (const m of data.moves) game.move({ from: m.from, to: m.to, promotion: m.promotion || 'q' });
                 if (!isAnalysisMode) board.position(game.fen(), false);
                 if (data.moves.length > 0) {
                     const lm = game.history({ verbose: true }).pop();
                     if (lm) highlightLastMove(lm.from, lm.to);
                 }
+            } else if (activeInitialFen) {
+                resetChessToMatchStart(game);
+                if (!isAnalysisMode) board.position(game.fen(), false);
             }
             if (data.timeControlName && timeControlLimits[data.timeControlName]) {
                 $('#time-control-select').val(data.timeControlName);
@@ -3519,6 +4334,10 @@ function handleStandardP2PMessage(data, isRestored = false) {
             updateLifecycleButtons();
             updateTurnStatusDisplay();
             runChessClockEngine();
+            if (data.predictionPool || (isSpectator && isPaidMode && contractSupportsV2Vault)) {
+                renderPredictionPoolUI(data.predictionPool || currentPredictionPool);
+                if (isSpectator && activeMatchId) refreshUserSpectatorBets(activeMatchId);
+            }
             break;
 
         case 'WALLET_REGISTERED':
@@ -3643,6 +4462,9 @@ function handleStandardP2PMessage(data, isRestored = false) {
                 runChessClockEngine();
                 updateLifecycleButtons();
                 updateTurnStatusDisplay();
+                if (isSpectator && isPaidMode && contractSupportsV2Vault && game.history().length === 20) {
+                    renderPredictionPoolUI(currentPredictionPool);
+                }
                 saveGameState();
             }
             break;
@@ -3988,17 +4810,51 @@ function connectLobbyTelemetrySocket() {
                 if (window.LitSocial && typeof window.LitSocial.handleMessage === 'function') {
                     if (window.LitSocial.handleMessage(data)) return;
                 }
+                if (data.type === 'BOUNTIES_LIST') {
+                    renderBountiesList(data.bounties);
+                    return;
+                }
+                if (data.type === 'BOUNTY_DUEL_INCOMING') {
+                    renderBountyDuelBanner(data, 'incoming');
+                    return;
+                }
+                if (data.type === 'BOUNTY_DUEL_SENT') {
+                    renderBountyDuelBanner(data, 'outgoing');
+                    return;
+                }
+                if (data.type === 'BOUNTY_DUEL_DECLINED') {
+                    clearBountyDuelBanner();
+                    showToast(`${data.creatorName || 'Bounty creator'} declined the bounty duel.`, "warn");
+                    return;
+                }
+                if (data.type === 'BOUNTY_DUEL_EXPIRED') {
+                    clearBountyDuelBanner();
+                    return;
+                }
+                if (data.type === 'BOUNTY_MATCH_STARTED') {
+                    launchBountyMatch(data);
+                    return;
+                }
+                if (data.type === 'ERROR') {
+                    showToast(data.reason || 'Action failed.', "error");
+                    return;
+                }
                 if (data.type === 'LOBBY_TELEMETRY') {
                     if (data.totalGames) $('#total-games').text(Number(data.totalGames).toLocaleString());
                     if (data.activeGames !== undefined) $('#active-games').text(data.activeGames);
                     if (data.playersOnline !== undefined) $('#players-online').text(data.playersOnline);
+                    if (data.activeBountiesCount !== undefined) {
+                        $('#bounties-count-pill-home').text(data.activeBountiesCount).toggleClass('hidden-element', Number(data.activeBountiesCount) === 0);
+                    }
 
                     const listEl = $('#live-matches-list').empty();
                     if (Array.isArray(data.liveMatches) && data.liveMatches.length > 0) {
                         $('#live-matches-ticker').removeClass('hidden-element');
                         data.liveMatches.forEach(m => {
                             const cubeTag = m.cubeMultiplier > 1 ? ` 🎲${m.cubeMultiplier}x` : '';
-                            const pill = $(`<div class="ticker-match-pill">⚔️ <strong>${sanitizeHTML(m.white)}</strong> vs <strong>${sanitizeHTML(m.black)}</strong> (${sanitizeHTML(m.timeControl)}${cubeTag})</div>`);
+                            const poolTag = m.poolTotalEth > 0 ? ` 🏟️${Number(m.poolTotalEth).toFixed(2)}` : (m.isPaid ? ' 💰' : '');
+                            const bountyTag = m.bountyRewardEth > 0 ? ` 🎯${m.bountyRewardEth}` : '';
+                            const pill = $(`<div class="ticker-match-pill">⚔️ <strong>${sanitizeHTML(m.white)}</strong> vs <strong>${sanitizeHTML(m.black)}</strong> (${sanitizeHTML(m.timeControl)}${cubeTag}${poolTag}${bountyTag})</div>`);
                             pill.click(() => spectateMatchById(m.matchId));
                             listEl.append(pill);
                         });
@@ -4244,7 +5100,7 @@ function startOpeningCountdownDisplay() {
             stopOpeningCountdownDisplay();
             return;
         }
-        const waitingOn = game.history().length === 0 ? "White's opening move" : "Black's opening reply";
+        const waitingOn = game.turn() === 'w' ? "White's opening move" : "Black's opening move";
         $('#game-phase').text(`Status: Awaiting ${waitingOn} (${remaining}s)`);
     };
     renderPhase();
@@ -4363,6 +5219,10 @@ function resetMatchEnvironment() {
     isInQueue = false;
     isQueuedInVault = false;
     activeMatchId = null;
+    activeInitialFen = null;
+    activeBountyMeta = null;
+    currentPredictionPool = null;
+    mySpectatorBets = { 1: 0, 2: 0, 3: 0, claimed: false };
     isMatchActive = false;
     isSpectator = false;
     opponentWallet = null;
@@ -4372,7 +5232,7 @@ function resetMatchEnvironment() {
 
     $('#combat-chat-heading').text('💬 Combat Comms');
     $('#chat-text-input').attr('placeholder', 'Transmit message...');
-    $('#challenge-link-display, #spectator-banner, #tx-status-badge, #engine-best-move-badge, #cube-multiplier-badge').addClass('hidden-element');
+    $('#challenge-link-display, #spectator-banner, #bounty-match-banner, #spectator-prediction-panel, #gladiator-cut-badge, #tx-status-badge, #engine-best-move-badge, #cube-multiplier-badge').addClass('hidden-element');
     $('#analysis-eval-gauge').addClass('hidden-eval');
     $('#analysis-controls, #analysis-moves-panel, #post-game-controls').addClass('hidden-element');
     $('#match-settings-box, #live-action-controls').removeClass('hidden-element');
@@ -4507,13 +5367,13 @@ function setupAnalysisNavigation() {
         if (!gameResultSettled && !isSpectator) return;
         isAnalysisMode = true;
         analysisCurrentIndex = -1;
-        analysisGame.reset();
-        board.start(false);
+        resetChessToMatchStart(analysisGame);
+        board.position(activeInitialFen || 'start', false);
         clearMoveHighlights();
         updateCheckHighlight();
         updateCapturedPiecesAndMaterial();
         updateOpeningExplorerBadge([]);
-        calculateSimulatedEvaluation('start');
+        calculateSimulatedEvaluation(activeInitialFen || 'start');
         $('.notation-move-cell').removeClass('active-move');
     });
 
@@ -4523,13 +5383,13 @@ function setupAnalysisNavigation() {
         if (analysisCurrentIndex >= 0) {
             analysisCurrentIndex--;
             if (analysisCurrentIndex === -1) {
-                analysisGame.reset();
-                board.start(false);
+                resetChessToMatchStart(analysisGame);
+                board.position(activeInitialFen || 'start', false);
                 clearMoveHighlights();
                 updateCheckHighlight();
                 updateCapturedPiecesAndMaterial();
                 updateOpeningExplorerBadge([]);
-                calculateSimulatedEvaluation('start');
+                calculateSimulatedEvaluation(activeInitialFen || 'start');
                 $('.notation-move-cell').removeClass('active-move');
             } else {
                 displayHistoricalMoveIndex();
@@ -4774,6 +5634,103 @@ $(document).ready(function () {
         }
         $('#cube-offer-prompt').addClass('hidden-element');
         pendingCubeOffer = false;
+    });
+
+    // Spectator Prediction Pool bindings
+    $('.spec-outcome-card').click(function () {
+        const outVal = parseInt($(this).data('outcome'), 10);
+        if ([1, 2, 3].includes(outVal)) {
+            selectedBetOutcome = outVal;
+            updateSelectedOutcomeButtonLabel();
+        }
+    });
+    $('.spec-preset-btn').click(function () {
+        $('#spec-bet-amount-input').val($(this).data('amt'));
+    });
+    $('#btn-place-spec-bet').click(placeSpectatorPredictionBet);
+    $('#btn-claim-spec-winnings').click(claimSpectatorPoolWinnings);
+
+    // Custom-FEN Open Position Bounties bindings
+    $('#btn-open-bounties-home, #btn-open-bounties-arena').click(openBountiesModal);
+    $('#btn-close-bounties-modal').click(() => $('#bounties-modal').addClass('hidden-element'));
+    $('#bounties-modal').click(function (e) { if (e.target === this) $(this).addClass('hidden-element'); });
+    $('#bounty-tab-browse').click(() => switchBountiesTab('browse'));
+    $('#bounty-tab-create').click(() => switchBountiesTab('create'));
+    $('#bounty-preset-select').change(function () {
+        const key = $(this).val();
+        const preset = BOUNTY_PRESET_POSITIONS[key];
+        if (preset) {
+            bountyCreatePreviewOrientation = null;
+            $('#bounty-title-input').val(preset.title);
+            $('#bounty-fen-input').val(preset.fen);
+            $('#bounty-creator-color').val(preset.creatorColor);
+            validateBountyFenInput();
+        }
+    });
+    $('#bounty-fen-input').on('input', validateBountyFenInput);
+    $('#bounty-creator-color').change(() => {
+        bountyCreatePreviewOrientation = null;
+        updateBountyCreatePreview();
+    });
+    $('#btn-flip-bounty-create-preview').click(() => {
+        const creatorCol = $('#bounty-creator-color').val() === 'b' ? 'b' : 'w';
+        const current = bountyCreatePreviewOrientation || creatorCol;
+        bountyCreatePreviewOrientation = current === 'w' ? 'b' : 'w';
+        updateBountyCreatePreview();
+    });
+    $('#btn-submit-bounty').click(handleCreatePositionBounty);
+
+    $(document).on('click', '.btn-zoom-bounty', function () {
+        const bId = String($(this).data('bounty-id') || '').toLowerCase();
+        const found = (cachedBountiesData.active || []).find(x => String(x.bountyId).toLowerCase() === bId);
+        if (found) openBountyZoomModal(found);
+    });
+    $('#btn-close-bounty-zoom').click(() => $('#bounty-zoom-modal').addClass('hidden-element'));
+    $('#bounty-zoom-modal').click(function (e) { if (e.target === this) $(this).addClass('hidden-element'); });
+    $('#btn-bounty-zoom-flip').click(() => {
+        bountyZoomOrientation = bountyZoomOrientation === 'w' ? 'b' : 'w';
+        renderBountyZoomBoard();
+    });
+    $('#btn-bounty-zoom-copy').click(() => {
+        if (activeBountyZoomData && activeBountyZoomData.fen) {
+            navigator.clipboard.writeText(activeBountyZoomData.fen);
+            showToast("Bounty FEN copied to clipboard!", "success", 2000);
+        }
+    });
+    $('#btn-bounty-zoom-challenge').click(() => {
+        if (activeBountyZoomData && activeBountyZoomData.bountyId) {
+            $('#bounty-zoom-modal').addClass('hidden-element');
+            handleChallengePositionBounty(activeBountyZoomData.bountyId);
+        }
+    });
+
+    $(document).on('click', '.btn-challenge-bounty', function () {
+        handleChallengePositionBounty($(this).data('bounty-id'));
+    });
+    $(document).on('click', '.btn-cancel-bounty', function () {
+        handleCancelPositionBounty($(this).data('bounty-id'), this);
+    });
+    $(document).on('click', '.btn-copy-bounty-fen', function () {
+        navigator.clipboard.writeText($(this).data('fen') || '');
+        showToast("Bounty FEN copied to clipboard!", "success", 2000);
+    });
+    $(document).on('click', '#btn-bounty-duel-accept', () => {
+        if (activeBountyDuel && lobbySocket && lobbySocket.readyState === WebSocket.OPEN) {
+            $('#btn-bounty-duel-accept').prop('disabled', true).text('Launching...');
+            lobbySocket.send(JSON.stringify({ type: 'BOUNTY_DUEL_RESPOND', duelId: activeBountyDuel.duelId, accepted: true }));
+        }
+    });
+    $(document).on('click', '#btn-bounty-duel-decline', () => {
+        if (activeBountyDuel && lobbySocket && lobbySocket.readyState === WebSocket.OPEN) {
+            lobbySocket.send(JSON.stringify({ type: 'BOUNTY_DUEL_RESPOND', duelId: activeBountyDuel.duelId, accepted: false }));
+        }
+        clearBountyDuelBanner();
+    });
+    $(document).on('click', '#btn-bounty-duel-cancel', () => {
+        if (activeBountyDuel && lobbySocket && lobbySocket.readyState === WebSocket.OPEN) {
+            lobbySocket.send(JSON.stringify({ type: 'BOUNTY_DUEL_CANCEL', duelId: activeBountyDuel.duelId }));
+        }
+        clearBountyDuelBanner();
     });
 
     loadSettings();

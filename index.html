@@ -16,6 +16,134 @@
     <!-- ====================== LIVE DIRECT CHALLENGE BANNERS ====================== -->
     <div id="incoming-challenge-banner" class="challenge-toast-banner hidden-element"></div>
     <div id="outgoing-challenge-banner" class="challenge-toast-banner challenge-outgoing hidden-element"></div>
+    <div id="bounty-duel-banner" class="challenge-toast-banner bounty-toast-banner hidden-element"></div>
+
+    <!-- ====================== CUSTOM-FEN OPEN POSITION BOUNTIES MODAL ====================== -->
+    <div id="bounties-modal" class="modal-backdrop hidden-element">
+        <div class="modal-card bounties-modal-card">
+            <div class="profile-modal-top">
+                <div>
+                    <h3 style="margin:0;">🎯 Open Position Bounties</h3>
+                    <p class="modal-subtitle" style="margin:4px 0 0 0;">Lock zkLTC rewards on-chain for specific opening or endgame FEN positions. Checkmate the bounty creator to claim automatically.</p>
+                </div>
+                <button id="btn-close-bounties-modal" class="btn-modal-close" title="Close">✕</button>
+            </div>
+
+            <div id="bounties-v1-notice" class="vault-notice-banner hidden-element">
+                ⚠️ Position Bounties require <code>LitChessEscrowV2</code>.
+            </div>
+
+            <div class="bounties-tab-bar">
+                <button type="button" id="bounty-tab-browse" class="bounty-tab-btn active">🎯 Active Bounties</button>
+                <button type="button" id="bounty-tab-create" class="bounty-tab-btn">+ Post Position Bounty</button>
+            </div>
+
+            <!-- Browse Bounties Pane -->
+            <div id="bounty-pane-browse">
+                <div id="bounties-active-list" class="bounties-scroll-list">
+                    <div class="social-empty-state">Loading active position bounties...</div>
+                </div>
+                <div id="bounties-claimed-section" class="hidden-element" style="margin-top:12px;">
+                    <div class="social-subhead"><span>🏆 Recently Claimed Bounties</span></div>
+                    <div id="bounties-claimed-list" class="bounties-claimed-list"></div>
+                </div>
+            </div>
+
+            <!-- Create Position Bounty Pane -->
+            <div id="bounty-pane-create" class="hidden-element">
+                <label for="bounty-preset-select">Choose Famous Position Preset (or Custom FEN):</label>
+                <select id="bounty-preset-select">
+                    <option value="custom">✏️ Custom FEN Position</option>
+                    <option value="marshall">⚔️ Ruy Lopez: Marshall Attack (8...d5)</option>
+                    <option value="najdorf">🔥 Sicilian Najdorf: Poisoned Pawn (7...Qb6)</option>
+                    <option value="kings_gambit">👑 King's Gambit Accepted (3.Nf3)</option>
+                    <option value="evans">⚡ Evans Gambit (4.b4 Bxb4)</option>
+                    <option value="fried_liver">🔥 Fried Liver Attack (6.Nxf7)</option>
+                    <option value="lucena">♖ Lucena Rook Endgame (Winning Technique)</option>
+                    <option value="philidor">♖ Philidor Rook Endgame (Defensive Draw Test)</option>
+                    <option value="q_vs_r">♕ Queen vs Rook Endgame</option>
+                </select>
+
+                <label for="bounty-title-input">Bounty Title (max 70 chars):</label>
+                <input type="text" id="bounty-title-input" placeholder="e.g. Beat my Marshall Attack in 3+2 Blitz" maxlength="70">
+
+                <label for="bounty-fen-input">Starting Position FEN:</label>
+                <input type="text" id="bounty-fen-input" placeholder="Paste valid FEN string..." autocomplete="off">
+                <div id="bounty-fen-status" class="bounty-fen-status">Enter or pick a preset FEN to validate.</div>
+
+                <div id="bounty-create-preview-wrap" class="bounty-create-preview-wrap hidden-element">
+                    <div id="bounty-create-mini-board" class="mini-fen-board mini-fen-board-md" aria-label="Live FEN Position Preview"></div>
+                    <div class="bounty-create-preview-meta">
+                        <strong id="bounty-preview-heading">Live Position Preview</strong>
+                        <div id="bounty-preview-turn" class="bounty-preview-sub">White to move</div>
+                        <div id="bounty-preview-orient" class="bounty-preview-sub">Viewing as White (Defender)</div>
+                        <button type="button" id="btn-flip-bounty-create-preview" class="btn-util" style="margin-top:6px; width:fit-content;">🔄 Flip Preview</button>
+                    </div>
+                </div>
+
+                <div class="bounty-form-grid">
+                    <div>
+                        <label for="bounty-creator-color">You Defend As:</label>
+                        <select id="bounty-creator-color">
+                            <option value="w" selected>♔ White</option>
+                            <option value="b">♚ Black</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="bounty-tc-select">Time Control:</label>
+                        <select id="bounty-tc-select">
+                            <option value="bullet">⚡ Bullet (1+0)</option>
+                            <option value="blitz" selected>🔥 Blitz (3+0)</option>
+                            <option value="blitz3_2">🔥 Blitz (3+2)</option>
+                            <option value="blitz5">🔥 Blitz (5+0)</option>
+                            <option value="rapid">⏱️ Rapid (10+0)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <div class="bounty-form-grid">
+                    <div>
+                        <label for="bounty-reward-input">Bounty Reward (zkLTC):</label>
+                        <input type="number" id="bounty-reward-input" value="0.05" step="0.01" min="0.005" max="5">
+                    </div>
+                    <div>
+                        <label for="bounty-min-elo-input">Min Elo Gate (0 = Open):</label>
+                        <input type="number" id="bounty-min-elo-input" value="0" step="50" min="0" max="3000">
+                    </div>
+                </div>
+
+                <label for="bounty-duration-select">Bounty Expiry Window:</label>
+                <select id="bounty-duration-select">
+                    <option value="86400">24 Hours</option>
+                    <option value="259200">3 Days</option>
+                    <option value="604800" selected>7 Days</option>
+                    <option value="2592000">30 Days</option>
+                </select>
+
+                <button type="button" id="btn-submit-bounty" class="btn-cta-launch" style="margin-top:4px;">🔒 Lock Position Bounty On-Chain</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ====================== BOUNTY POSITION ZOOM INSPECTOR MODAL ====================== -->
+    <div id="bounty-zoom-modal" class="modal-backdrop hidden-element" style="z-index: 6200;">
+        <div class="modal-card bounty-zoom-card">
+            <div class="profile-modal-top" style="margin-bottom:8px;">
+                <div>
+                    <h3 id="bounty-zoom-title" style="margin:0;">🎯 Position Preview</h3>
+                    <div id="bounty-zoom-sub" class="modal-subtitle" style="margin:3px 0 0 0; font-size:12px;"></div>
+                </div>
+                <button id="btn-close-bounty-zoom" class="btn-modal-close" title="Close">✕</button>
+            </div>
+            <div id="bounty-zoom-board" class="mini-fen-board mini-fen-board-lg"></div>
+            <div id="bounty-zoom-fen" class="bounty-fen-chip" style="margin-top:10px;"></div>
+            <div class="bounty-zoom-actions">
+                <button type="button" id="btn-bounty-zoom-flip" class="btn-secondary">🔄 Flip View</button>
+                <button type="button" id="btn-bounty-zoom-copy" class="btn-secondary">📋 Copy FEN</button>
+                <button type="button" id="btn-bounty-zoom-challenge" class="btn-cta-launch hidden-element" style="width:auto; padding:8px 14px;">⚔️ Challenge Bounty</button>
+            </div>
+        </div>
+    </div>
 
     <!-- ====================== SESSION VAULT & ZERO-POPUP KEY MODAL ====================== -->
     <div id="vault-modal" class="modal-backdrop hidden-element">
@@ -267,6 +395,9 @@
             </div>
             <div class="landing-wallet-anchor" style="display:flex; align-items:center; gap:10px; position:relative; flex-wrap:wrap; justify-content:flex-end;">
                 <a href="https://litchess.gitbook.io/litchess-docs" target="_blank" rel="noopener noreferrer" id="link-home-docs" class="btn-home-docs" title="Read LitChess Documentation">📖 Docs</a>
+                <button id="btn-open-bounties-home" class="btn-bounty-pill" title="Open Custom-FEN Position Bounties">
+                    🎯 Bounties <span id="bounties-count-pill-home" class="notif-pill hidden-element">0</span>
+                </button>
                 <button id="btn-open-vault-home" class="btn-vault-pill hidden-element" title="Manage Non-Custodial Session Vault">
                     🏦 Vault: <span id="vault-bal-pill-home">0.00</span> zkLTC
                 </button>
@@ -518,9 +649,11 @@
                     <span>Wallet: </span><span id="wallet-address">Not Connected</span>
                     <button id="btn-connect-wallet-arena" class="btn-wallet-sm">Connect</button>
                     <button id="btn-open-vault-arena" class="btn-wallet-sm btn-vault-sm hidden-element" title="Open Session Vault">🏦 <span id="vault-bal-pill-arena">0.00</span></button>
+                    <button id="btn-open-bounties-arena" class="btn-wallet-sm btn-bounty-sm" title="Custom-FEN Position Bounties">🎯 Bounties</button>
                     <button id="btn-claim-payout" class="btn-wallet-sm hidden-element" style="background:#10b981; color:#04130b;">💰 Claim Payout</button>
                 </div>
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <span id="gladiator-cut-badge" class="gladiator-badge hidden-element" title="Live Spectator Prediction Pool — 3% routes to competing players' Vaults">🏟️ Pool: 0 zkLTC</span>
                     <span id="cube-multiplier-badge" class="cube-badge hidden-element" title="Active Doubling Cube Stakes">🎲 1x</span>
                     <span id="tx-status-badge" class="tx-badge hidden-element">⛓️ Settling...</span>
                     <span id="game-phase" class="game-state-ticker">Status: Idle</span>
@@ -529,6 +662,9 @@
 
             <div id="spectator-banner" class="spectator-banner hidden-element">
                 👁️ SPECTATOR MODE — Watching Live Zero-Trust Feed
+            </div>
+            <div id="bounty-match-banner" class="bounty-match-banner hidden-element">
+                🎯 CUSTOM-FEN POSITION BOUNTY MATCH
             </div>
 
             <div class="match-arena-container">
@@ -709,6 +845,46 @@
                     <button id="btn-accept-cube" class="btn-cta-launch" style="flex:1; padding:7px 10px; font-size:12px;">🎲 Accept (2x)</button>
                     <button id="btn-drop-cube" class="btn-warning" style="flex:1; padding:7px 10px; font-size:12px;">🏳️ Drop (Resign 1x)</button>
                 </div>
+            </div>
+
+            <!-- Live Spectator Prediction Pool (+ 3% Gladiator Cut) -->
+            <div id="spectator-prediction-panel" class="spec-pool-panel hidden-element">
+                <div class="spec-pool-header">
+                    <span>🏟️ Prediction Pool</span>
+                    <span id="spec-pool-status-badge" class="spec-pool-status-open">🟢 Open (Locks Move 10)</span>
+                </div>
+                <div class="spec-pool-metrics">
+                    <span>Total Pool: <strong id="spec-pool-total-eth">0.000 zkLTC</strong></span>
+                    <span class="spec-gladiator-pill">⚔️ 3% Cut: <strong id="spec-pool-gladiator-eth">0.0000</strong></span>
+                </div>
+                <div class="spec-outcome-grid">
+                    <button type="button" class="spec-outcome-card selected" data-outcome="1" id="spec-outcome-w">
+                        <span class="spec-out-label">♔ White</span>
+                        <strong class="spec-out-odds" id="spec-odds-w">—</strong>
+                        <small id="spec-pot-w">0.000</small>
+                    </button>
+                    <button type="button" class="spec-outcome-card" data-outcome="3" id="spec-outcome-d">
+                        <span class="spec-out-label">🤝 Draw</span>
+                        <strong class="spec-out-odds" id="spec-odds-d">—</strong>
+                        <small id="spec-pot-d">0.000</small>
+                    </button>
+                    <button type="button" class="spec-outcome-card" data-outcome="2" id="spec-outcome-b">
+                        <span class="spec-out-label">♚ Black</span>
+                        <strong class="spec-out-odds" id="spec-odds-b">—</strong>
+                        <small id="spec-pot-b">0.000</small>
+                    </button>
+                </div>
+                <div id="spec-bet-controls">
+                    <div class="spec-bet-presets">
+                        <button type="button" class="spec-preset-btn" data-amt="0.01">0.01</button>
+                        <button type="button" class="spec-preset-btn" data-amt="0.05">0.05</button>
+                        <button type="button" class="spec-preset-btn" data-amt="0.1">0.10</button>
+                        <input type="number" id="spec-bet-amount-input" value="0.01" step="0.01" min="0.001" max="5" placeholder="zkLTC">
+                    </div>
+                    <button type="button" id="btn-place-spec-bet" class="btn-cta-launch" style="padding:8px; font-size:12px;">🎲 Stake Prediction (White)</button>
+                </div>
+                <div id="spec-my-bets-strip" class="spec-my-bets-strip hidden-element"></div>
+                <button type="button" id="btn-claim-spec-winnings" class="btn-cta-launch hidden-element" style="margin-top:6px; padding:8px; font-size:12px;">💰 Claim Prediction Winnings</button>
             </div>
 
             <h3 id="combat-chat-heading" style="margin-top:12px;">💬 Combat Comms</h3>

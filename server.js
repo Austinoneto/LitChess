@@ -130,7 +130,11 @@ const CONTRACT_ABI = [
     "function escalateDoublingCube((bytes32 matchId, uint8 newMultiplier, uint256 additionalWhite, uint256 additionalBlack, uint64 deadline) p, bytes _sigWhite, bytes _sigBlack) external",
     "function resolveMatchBySignedState((bytes32 matchId, address winner, uint256 moveCount, bytes32 fenHash, uint8 cubeMultiplier) p, bytes _sigWhite, bytes _sigBlack) external",
     "function lockPredictionPool(bytes32 _matchId) external",
-    "function predictionPools(bytes32) external view returns (uint256 totalWhite, uint256 totalBlack, uint256 totalDraw, bool locked, bool settled, uint8 winningOutcome)"
+    "function predictionPools(bytes32) external view returns (uint256 totalWhite, uint256 totalBlack, uint256 totalDraw, bool locked, bool settled, uint8 winningOutcome)",
+    "function gladiatorCutBps() external view returns (uint256)",
+    "function spectatorFeeBps() external view returns (uint256)",
+    "function bounties(bytes32) external view returns (bytes32 bountyId, address creator, bytes32 fenHash, uint256 rewardAmount, uint16 minElo, uint8 timeControl, uint64 deadline, bool active, bool claimed, address winner)",
+    "function claimPositionBounty(bytes32 _bountyId, address _winner) external"
 ];
 const CONTRACT_V2_MATCH_ABI = [
     "function matches(bytes32) external view returns (bytes32 matchId, address playerWhite, address playerBlack, uint256 wagerWhite, uint256 wagerBlack, uint256 wagerAmount, uint8 status, uint256 lastMoveTimestamp, uint8 timeControl, bool fundedFromVault, uint8 cubeMultiplier)"
@@ -290,7 +294,15 @@ async function detectChainAndContractVersion() {
     try {
         await withTimeout(escrowContract.vaultBalances(serverWallet.address), 8000, 'vaultBalances()');
         isV2Contract = true;
-        console.log('🏦 Detected LitChessEscrowV2 contract! Session Vault, Doubling Cube & EIP-712 Settlement ACTIVE.');
+        try {
+            const [gBps, sBps] = await Promise.all([
+                withTimeout(escrowContract.gladiatorCutBps(), 5000, 'gladiatorCutBps'),
+                withTimeout(escrowContract.spectatorFeeBps(), 5000, 'spectatorFeeBps')
+            ]);
+            cachedGladiatorBps = Number(gBps || 300);
+            cachedSpectatorFeeBps = Number(sBps || 200);
+        } catch (_) {}
+        console.log('🏦 Detected LitChessEscrowV2 contract! Session Vault, Doubling Cube, Prediction Pools & Position Bounties ACTIVE.');
     } catch (_) {
         isV2Contract = false;
         console.log('📜 Detected LitChessEscrow V1 contract. Deploy LitChessEscrowV2.sol to unlock Vault & Doubling Cube.');
@@ -453,6 +465,58 @@ async function saveRatings() {
         await saveChain;
     } catch (e) {
         console.error("[RATINGS] Save failed:", e.message);
+    }
+}
+
+// =====================================================================
+// 2B. PERSISTENT CUSTOM-FEN OPEN POSITION BOUNTIES STORE (V2)
+// =====================================================================
+const BOUNTIES_FILE = path.join(__dirname, 'bounties.json');
+let positionBounties = [];
+let bountySaveChain = Promise.resolve();
+const pendingBountyDuels = new Map(); // duelId -> { ... }
+
+async function loadBounties() {
+    try {
+        const parsed = await externalStorage.loadJSON('bounties', BOUNTIES_FILE, []);
+        if (Array.isArray(parsed)) {
+            positionBounties = parsed;
+            console.log(`[BOUNTIES] Loaded ${positionBounties.length} position bounty records.`);
+            return;
+        }
+    } catch (err) {
+        console.warn('[BOUNTIES] Load warning:', err.message);
+    }
+    positionBounties = [];
+}
+
+async function saveBounties() {
+    try {
+        bountySaveChain = bountySaveChain.then(async () => {
+            await externalStorage.saveJSON('bounties', BOUNTIES_FILE, positionBounties);
+        });
+        await bountySaveChain;
+    } catch (err) {
+        console.error('[BOUNTIES] Save failed:', err.message);
+    }
+}
+
+function normalizeFenString(rawFen) {
+    if (!rawFen || typeof rawFen !== 'string') return '';
+    return rawFen.trim().replace(/\s+/g, ' ');
+}
+
+function validatePlayableFen(rawFen) {
+    const normalized = normalizeFenString(rawFen);
+    if (normalized.length < 15 || normalized.length > 120) return null;
+    try {
+        const c = new Chess();
+        const loaded = c.load(normalized);
+        if (loaded === false) return null;
+        if (chessIsGameOver(c)) return null;
+        return { fen: normalized, turn: c.turn() };
+    } catch (_) {
+        return null;
     }
 }
 
@@ -838,6 +902,117 @@ function broadcastToSpectators(matchId, payload, excludeWs = null) {
     });
 }
 
+function sendToAuthedWallet(wallet, payload) {
+    const clean = String(wallet || '').toLowerCase();
+    if (!clean) return;
+    const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    server.clients.forEach((client) => {
+        if (client.readyState === WebSocket.OPEN && client.socialWallet === clean) {
+            sendSafe(client, serialized);
+        }
+    });
+}
+
+function broadcastAllClients(payload) {
+    const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    server.clients.forEach((client) => {
+        if (client.readyState === WebSocket.OPEN) {
+            sendSafe(client, serialized);
+        }
+    });
+}
+
+let cachedGladiatorBps = 300;
+let cachedSpectatorFeeBps = 200;
+
+async function fetchPredictionPoolSnapshot(matchId) {
+    if (!isV2Contract || !matchId) return null;
+    try {
+        const cleanId = ensureBytes32(matchId);
+        const p = await withTimeout(escrowContract.predictionPools(cleanId), 8000, 'predictionPools()');
+        const totalWhiteWei = BigInt(p.totalWhite || 0);
+        const totalBlackWei = BigInt(p.totalBlack || 0);
+        const totalDrawWei = BigInt(p.totalDraw || 0);
+        const totalPoolWei = totalWhiteWei + totalBlackWei + totalDrawWei;
+        const gladiatorCutWei = (totalPoolWei * BigInt(cachedGladiatorBps)) / 10000n;
+        const snap = {
+            matchId,
+            totalWhiteEth: Number(ethers.formatEther(totalWhiteWei)),
+            totalBlackEth: Number(ethers.formatEther(totalBlackWei)),
+            totalDrawEth: Number(ethers.formatEther(totalDrawWei)),
+            totalPoolEth: Number(ethers.formatEther(totalPoolWei)),
+            gladiatorCutEth: Number(ethers.formatEther(gladiatorCutWei)),
+            gladiatorCutBps: cachedGladiatorBps,
+            spectatorFeeBps: cachedSpectatorFeeBps,
+            locked: Boolean(p.locked),
+            settled: Boolean(p.settled),
+            winningOutcome: Number(p.winningOutcome || 0)
+        };
+        const room = rooms.get(matchId);
+        if (room) {
+            room.lastPoolSnapshot = snap;
+            room.lastPoolTotalEth = snap.totalPoolEth;
+        }
+        return snap;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function broadcastPredictionPoolUpdate(matchId) {
+    const snap = await fetchPredictionPoolSnapshot(matchId);
+    if (!snap) return null;
+    broadcastToRoom(matchId, {
+        type: 'PREDICTION_POOL_UPDATE',
+        matchId,
+        pool: snap
+    });
+    return snap;
+}
+
+function serializePublicBounties() {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const activeList = [];
+    const claimedList = [];
+
+    for (const b of positionBounties) {
+        if (b.claimed) {
+            claimedList.push({
+                ...b,
+                creatorName: b.creatorName || social.getDisplayName(b.creator),
+                winnerName: b.winnerName || (b.winner ? social.getDisplayName(b.winner) : null),
+                creatorPresence: social.computePresence(b.creator)
+            });
+            continue;
+        }
+        if (!b.active || b.cancelled) continue;
+        if (b.deadline && Number(b.deadline) <= nowSec) continue;
+        activeList.push({
+            ...b,
+            creatorName: b.creatorName || social.getDisplayName(b.creator),
+            creatorPresence: social.computePresence(b.creator)
+        });
+    }
+
+    activeList.sort((a, b) => {
+        const aOnline = a.creatorPresence && a.creatorPresence.status === 'online' ? 0 : 1;
+        const bOnline = b.creatorPresence && b.creatorPresence.status === 'online' ? 0 : 1;
+        return aOnline - bOnline || Number(b.rewardEth || 0) - Number(a.rewardEth || 0);
+    });
+
+    return {
+        active: activeList.slice(0, 40),
+        claimed: claimedList.slice(0, 12)
+    };
+}
+
+function broadcastBountiesList() {
+    broadcastAllClients({
+        type: 'BOUNTIES_LIST',
+        bounties: serializePublicBounties()
+    });
+}
+
 // =====================================================================
 // AUTHORITATIVE MILLISECOND CLOCK ENGINE
 // =====================================================================
@@ -909,6 +1084,13 @@ function buildGameStateSnapshot(room) {
         wagerWhiteEth: room.wagerWhiteWei ? Number(ethers.formatEther(room.wagerWhiteWei)) : (room.wagerEth || 0),
         wagerBlackEth: room.wagerBlackWei ? Number(ethers.formatEther(room.wagerBlackWei)) : (room.wagerEth || 0),
         timeControlName: room.timeControlName,
+        initialFen: room.initialFen || null,
+        bountyId: room.bountyId || null,
+        bountyTitle: room.bountyTitle || null,
+        bountyRewardEth: room.bountyRewardEth || 0,
+        bountyCreator: room.bountyCreator || null,
+        bountyChallenger: room.bountyChallenger || null,
+        predictionPool: room.lastPoolSnapshot || null,
         gameEnded: room.gameEnded,
         spectatorCount: Math.max(0, room.clients.size - room.players.size)
     };
@@ -940,12 +1122,24 @@ function syncRoomPlayerIdentities(room) {
 function createRoomInstance(matchId, overrides = {}) {
     const initialSec = overrides.whiteTime ?? 180;
     const initialInc = overrides.inc ?? 0;
+    const chessInstance = new Chess();
+    if (overrides.initialFen) {
+        try { chessInstance.load(overrides.initialFen); } catch (_) {}
+    }
     return {
         matchId,
         clients: new Set(),
         players: new Map(),
         spectators: new Set(),
-        chess: new Chess(),
+        chess: chessInstance,
+        initialFen: overrides.initialFen || null,
+        bountyId: overrides.bountyId || null,
+        bountyTitle: overrides.bountyTitle || null,
+        bountyCreator: overrides.bountyCreator || null,
+        bountyChallenger: overrides.bountyChallenger || null,
+        bountyRewardEth: overrides.bountyRewardEth || 0,
+        lastPoolSnapshot: null,
+        lastPoolTotalEth: 0,
         idleTime: 0,
         txPending: false,
         isPaidMode: false,
@@ -1165,14 +1359,19 @@ class TransactionRelayer {
         this.processQueue();
     }
 
+    enqueueClaimBounty(bountyId, winnerWallet, room, matchId) {
+        this.queue.push({ action: 'CLAIM_BOUNTY', bountyId, winnerWallet, room, matchId });
+        this.processQueue();
+    }
+
     async processQueue() {
         if (this.isProcessing || this.queue.length === 0) return;
         this.isProcessing = true;
 
         try {
             const job = this.queue.shift();
-            const { action, matchId, winnerWallet, room, tourney, winnerColor, reason, agreement, escalation, settlement } = job;
-            const cleanMatchId = ensureBytes32(matchId || (agreement && agreement.matchId));
+            const { action, matchId, bountyId, winnerWallet, room, tourney, winnerColor, reason, agreement, escalation, settlement } = job;
+            const cleanMatchId = ensureBytes32(bountyId || matchId || (agreement && agreement.matchId));
             const maxRetries = (action === 'LOCK_POOL' || action === 'START_VAULT_MATCH' || action === 'ESCALATE_CUBE') ? 2 : 3;
             let attempt = 0;
 
@@ -1284,6 +1483,16 @@ class TransactionRelayer {
                             15000,
                             'lockPredictionPool'
                         );
+                    } else if (action === 'CLAIM_BOUNTY') {
+                        console.log(`[RELAYER] Submitting claimPositionBounty ${cleanMatchId} -> Winner: ${winnerWallet} (nonce ${this.localNonce})`);
+                        tx = await withTimeout(
+                            escrowContract.claimPositionBounty(cleanMatchId, ethers.getAddress(winnerWallet), {
+                                nonce: this.localNonce,
+                                gasLimit: 260000
+                            }),
+                            20000,
+                            'claimPositionBounty'
+                        );
                     } else {
                         const targetWinner = winnerWallet || ethers.ZeroAddress;
                         console.log(`[RELAYER] Submitting oracle resolveMatch for ${cleanMatchId} -> Winner: ${targetWinner} (nonce ${this.localNonce})`);
@@ -1297,7 +1506,7 @@ class TransactionRelayer {
                         );
                     }
 
-                    if (['RESOLVE', 'SIGNED_RESOLVE', 'ABORT', 'ESCALATE_CUBE'].includes(action)) {
+                    if (['RESOLVE', 'SIGNED_RESOLVE', 'ABORT', 'ESCALATE_CUBE', 'CLAIM_BOUNTY'].includes(action)) {
                         broadcastToRoom(matchId, {
                             type: 'TX_SUBMITTED',
                             action,
@@ -1314,8 +1523,45 @@ class TransactionRelayer {
                         onVaultMatchConfirmedOnChain(agreement, receipt.hash);
                     } else if (action === 'ESCALATE_CUBE') {
                         onDoublingCubeConfirmedOnChain(matchId, room, escalation, receipt.hash);
+                    } else if (action === 'LOCK_POOL') {
+                        broadcastPredictionPoolUpdate(matchId);
+                    } else if (action === 'CLAIM_BOUNTY') {
+                        const cleanBId = ensureBytes32(bountyId).toLowerCase();
+                        const bRec = positionBounties.find(x => String(x.bountyId).toLowerCase() === cleanBId);
+                        const winnerName = social.getDisplayName(winnerWallet);
+                        if (bRec) {
+                            bRec.active = false;
+                            bRec.claimed = true;
+                            bRec.winner = winnerWallet.toLowerCase();
+                            bRec.winnerName = winnerName;
+                            bRec.claimedAt = Date.now();
+                            bRec.claimTxHash = receipt.hash;
+                            saveBounties();
+                        }
+                        broadcastToRoom(matchId, {
+                            type: 'BOUNTY_CLAIMED',
+                            bountyId: cleanBId,
+                            bountyTitle: (bRec && bRec.title) || (room && room.bountyTitle) || 'Position Bounty',
+                            rewardEth: (bRec && bRec.rewardEth) || (room && room.bountyRewardEth) || 0,
+                            winnerWallet: winnerWallet.toLowerCase(),
+                            winnerName,
+                            txHash: receipt.hash
+                        });
+                        broadcastToRoom(matchId, {
+                            type: 'TX_SETTLED',
+                            txHash: receipt.hash,
+                            winnerWallet: winnerWallet.toLowerCase()
+                        });
+                        social.emitActivityEvent(
+                            winnerWallet,
+                            'bounty',
+                            `claimed the ${(bRec && bRec.rewardEth) || 0} zkLTC Position Bounty "${(bRec && bRec.title) || 'Custom FEN'}"! 🎯`,
+                            { matchId }
+                        );
+                        broadcastBountiesList();
                     } else if (action === 'ABORT') {
                         broadcastToRoom(matchId, { type: 'MATCH_ABORTED', txHash: receipt.hash });
+                        broadcastPredictionPoolUpdate(matchId);
                     } else if (action === 'TOURNEY_RESOLVE' && tourney) {
                         tourney.players.forEach(p => {
                             sendSafe(p.ws, { type: 'TX_SETTLED', txHash: receipt.hash, winnerWallet });
@@ -1327,6 +1573,7 @@ class TransactionRelayer {
                             txHash: receipt.hash,
                             winnerWallet: winnerWallet || ethers.ZeroAddress
                         });
+                        broadcastPredictionPoolUpdate(matchId);
                         if (room && room.isPaidMode && room.whiteWallet && room.blackWallet) {
                             const delta = await updateRatingsAfterGame(room.whiteWallet, room.blackWallet, winnerWallet || ethers.ZeroAddress, room);
                             recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet || ethers.ZeroAddress, reason, delta);
@@ -1671,6 +1918,28 @@ function finalizeGameEnd(room, matchId, winnerColor, reason) {
             relayer.enqueueResolve(matchId, winnerWallet, room, winnerColor, reason);
         }
     } else {
+        if (room.bountyId && isV2Contract) {
+            const cleanBId = ensureBytes32(room.bountyId).toLowerCase();
+            const bRec = positionBounties.find(x => String(x.bountyId).toLowerCase() === cleanBId);
+            if (
+                winnerWallet &&
+                winnerWallet !== ethers.ZeroAddress &&
+                room.bountyChallenger &&
+                winnerWallet.toLowerCase() === room.bountyChallenger.toLowerCase()
+            ) {
+                if (!bRec || (bRec.active && !bRec.claimed)) {
+                    room.txPending = true;
+                    relayer.enqueueClaimBounty(cleanBId, winnerWallet, room, matchId);
+                }
+            } else {
+                broadcastToRoom(matchId, {
+                    type: 'BOUNTY_DEFENDED',
+                    bountyId: cleanBId,
+                    bountyTitle: room.bountyTitle || 'Position Bounty',
+                    rewardEth: room.bountyRewardEth || 0
+                });
+            }
+        }
         updateRatingsAfterGame(room.whiteWallet, room.blackWallet, winnerWallet, room).then((delta) => {
             recordRoomOutcomeToSocial(room, matchId, winnerColor, winnerWallet, reason, delta);
         });
@@ -2021,19 +2290,357 @@ server.on('connection', (ws, req) => {
                             timeControl: r.timeControlName,
                             isPaid: r.isPaidMode,
                             cubeMultiplier: r.cubeMultiplier || 1,
+                            poolTotalEth: r.lastPoolTotalEth || 0,
+                            bountyRewardEth: r.bountyRewardEth || 0,
+                            bountyTitle: r.bountyTitle || null,
                             moveCount: r.chess.history().length
                         });
                     }
                 });
+                const bSummary = serializePublicBounties();
                 sendSafe(ws, {
                     type: 'LOBBY_TELEMETRY',
                     totalGames: totalGamesPlayedCount,
                     activeGames: rooms.size,
                     playersOnline: server.clients.size,
                     isV2Contract,
+                    activeBountiesCount: bSummary.active.length,
                     liveMatches: liveMatches.slice(0, 15),
                     tournaments: getTourneySummaryList()
                 });
+                return;
+            }
+
+            // ---------- SPECTATOR PREDICTION POOLS (V2 — 3% GLADIATOR CUT) ----------
+            if (type === 'GET_PREDICTION_POOL' || type === 'SPECTATOR_BET_PLACED') {
+                const targetMatchId = message.matchId || currentMatchId;
+                if (!targetMatchId || !isV2Contract) return;
+                if (type === 'SPECTATOR_BET_PLACED') {
+                    await broadcastPredictionPoolUpdate(targetMatchId);
+                } else {
+                    const snap = await fetchPredictionPoolSnapshot(targetMatchId);
+                    if (snap) {
+                        sendSafe(ws, { type: 'PREDICTION_POOL_UPDATE', matchId: targetMatchId, pool: snap });
+                    }
+                }
+                return;
+            }
+
+            // ---------- CUSTOM-FEN OPEN POSITION BOUNTIES (V2) ----------
+            if (type === 'GET_BOUNTIES') {
+                sendSafe(ws, { type: 'BOUNTIES_LIST', bounties: serializePublicBounties() });
+                return;
+            }
+
+            if (type === 'BOUNTY_REGISTER') {
+                if (!isV2Contract) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Position Bounties require LitChessEscrowV2.' });
+                    return;
+                }
+                const wallet = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
+                if (!wallet || !ethers.isAddress(wallet)) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Authenticate your wallet before registering a bounty.' });
+                    return;
+                }
+                const cleanBountyId = String(message.bountyId || '').trim().toLowerCase();
+                if (!/^0x[0-9a-f]{64}$/.test(cleanBountyId)) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Invalid bounty ID.' });
+                    return;
+                }
+                const fenCheck = validatePlayableFen(message.fen);
+                if (!fenCheck) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Invalid or already-finished FEN position.' });
+                    return;
+                }
+                const title = String(message.title || 'Custom Position Challenge').trim().slice(0, 70);
+                if (RESTRICTED_WORDS.some(w => title.toLowerCase().includes(w))) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Bounty title blocked by moderation.' });
+                    return;
+                }
+                const creatorColor = message.creatorColor === 'b' ? 'b' : 'w';
+                const expectedFenHash = ethers.id(fenCheck.fen).toLowerCase();
+
+                let chainBounty = null;
+                for (let attempt = 1; attempt <= 4; attempt++) {
+                    try {
+                        const b = await withTimeout(escrowContract.bounties(cleanBountyId), 8000, 'bounties()');
+                        if (b && b.active && !b.claimed && String(b.creator || '').toLowerCase() === wallet) {
+                            chainBounty = b;
+                            break;
+                        }
+                    } catch (_) {}
+                    if (attempt < 4) await new Promise(r => setTimeout(r, 1200));
+                }
+
+                if (!chainBounty) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'On-chain bounty not yet confirmed or unauthorized.' });
+                    return;
+                }
+                if (String(chainBounty.fenHash || '').toLowerCase() !== expectedFenHash) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'FEN hash does not match on-chain bounty commitment.' });
+                    return;
+                }
+
+                const tcCfg = getTimeControlFromIndex(Number(chainBounty.timeControl || 1));
+                const rewardEth = Number(ethers.formatEther(chainBounty.rewardAmount || 0));
+                const creatorName = await fetchUsername(wallet);
+
+                positionBounties = positionBounties.filter(x => String(x.bountyId).toLowerCase() !== cleanBountyId);
+                positionBounties.unshift({
+                    bountyId: cleanBountyId,
+                    creator: wallet,
+                    creatorName,
+                    title,
+                    fen: fenCheck.fen,
+                    turn: fenCheck.turn,
+                    fenHash: expectedFenHash,
+                    creatorColor,
+                    rewardEth,
+                    minElo: Number(chainBounty.minElo || 0),
+                    timeControl: tcCfg.name,
+                    deadline: Number(chainBounty.deadline || 0),
+                    active: true,
+                    claimed: false,
+                    winner: null,
+                    winnerName: null,
+                    createdAt: Date.now()
+                });
+                if (positionBounties.length > 250) positionBounties.length = 250;
+                await saveBounties();
+
+                social.emitActivityEvent(wallet, 'bounty', `locked a ${rewardEth} zkLTC Position Bounty: "${title}" 🎯`);
+                broadcastBountiesList();
+                sendSafe(ws, { type: 'BOUNTY_REGISTERED_OK', bountyId: cleanBountyId });
+                return;
+            }
+
+            if (type === 'BOUNTY_CANCEL') {
+                const wallet = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
+                const cleanBountyId = String(message.bountyId || '').trim().toLowerCase();
+                if (!wallet || !/^0x[0-9a-f]{64}$/.test(cleanBountyId)) return;
+                const bRec = positionBounties.find(x => String(x.bountyId).toLowerCase() === cleanBountyId);
+                if (!bRec || bRec.creator !== wallet) return;
+
+                try {
+                    const chainB = await withTimeout(escrowContract.bounties(cleanBountyId), 8000, 'bounties()');
+                    if (chainB.active) {
+                        sendSafe(ws, { type: 'ERROR', reason: 'Bounty is still active on-chain. Wait for cancel tx confirmation.' });
+                        return;
+                    }
+                } catch (_) {}
+
+                bRec.active = false;
+                bRec.cancelled = true;
+                await saveBounties();
+                broadcastBountiesList();
+                return;
+            }
+
+            if (type === 'BOUNTY_CHALLENGE_REQUEST') {
+                if (!isV2Contract) return;
+                const challenger = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
+                if (!challenger || !ethers.isAddress(challenger)) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Connect and verify your wallet to challenge a Position Bounty.' });
+                    return;
+                }
+                const cleanBountyId = String(message.bountyId || '').trim().toLowerCase();
+                const bRec = positionBounties.find(x => String(x.bountyId).toLowerCase() === cleanBountyId);
+                const nowSec = Math.floor(Date.now() / 1000);
+                if (!bRec || !bRec.active || bRec.claimed || (bRec.deadline && bRec.deadline <= nowSec)) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'This Position Bounty is no longer active.' });
+                    return;
+                }
+                if (challenger === bRec.creator) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'You cannot challenge your own Position Bounty.' });
+                    return;
+                }
+
+                const tcCfg = getTimeControlConfig(bRec.timeControl);
+                const challengerElo = getRating(challenger, tcCfg.ratingBucket);
+                if (bRec.minElo > 0 && challengerElo < bRec.minElo) {
+                    sendSafe(ws, { type: 'ERROR', reason: `Elo gate: Minimum ${bRec.minElo} ${tcCfg.ratingBucket.toUpperCase()} Elo required (yours: ${challengerElo}).` });
+                    return;
+                }
+
+                const creatorPresence = social.computePresence(bRec.creator);
+                if (creatorPresence.status === 'offline') {
+                    sendSafe(ws, { type: 'ERROR', reason: `${bRec.creatorName || 'Bounty creator'} is currently offline. Message or follow them to arrange a duel.` });
+                    return;
+                }
+                if (creatorPresence.status === 'in_match') {
+                    sendSafe(ws, { type: 'ERROR', reason: `${bRec.creatorName || 'Bounty creator'} is currently in an active match.` });
+                    return;
+                }
+
+                // Clear any prior pending duel from same challenger on this bounty
+                for (const [did, existing] of pendingBountyDuels.entries()) {
+                    if (existing.bountyId === cleanBountyId && existing.challengerWallet === challenger) {
+                        if (existing.timeoutHandle) clearTimeout(existing.timeoutHandle);
+                        pendingBountyDuels.delete(did);
+                    }
+                }
+
+                const duelId = crypto.randomBytes(10).toString('hex');
+                const challengerName = await fetchUsername(challenger);
+                const expiresAt = Date.now() + 60000;
+                const duel = {
+                    duelId,
+                    bountyId: cleanBountyId,
+                    bountyTitle: bRec.title,
+                    rewardEth: bRec.rewardEth,
+                    timeControl: bRec.timeControl,
+                    creatorWallet: bRec.creator,
+                    creatorName: bRec.creatorName || social.getDisplayName(bRec.creator),
+                    challengerWallet: challenger,
+                    challengerName,
+                    challengerElo,
+                    expiresAt,
+                    timeoutHandle: setTimeout(() => {
+                        const d = pendingBountyDuels.get(duelId);
+                        if (!d) return;
+                        pendingBountyDuels.delete(duelId);
+                        sendToAuthedWallet(d.challengerWallet, { type: 'BOUNTY_DUEL_EXPIRED', duelId });
+                        sendToAuthedWallet(d.creatorWallet, { type: 'BOUNTY_DUEL_EXPIRED', duelId });
+                    }, 60000)
+                };
+                pendingBountyDuels.set(duelId, duel);
+
+                sendToAuthedWallet(bRec.creator, {
+                    type: 'BOUNTY_DUEL_INCOMING',
+                    duelId,
+                    bountyId: cleanBountyId,
+                    bountyTitle: bRec.title,
+                    rewardEth: bRec.rewardEth,
+                    timeControl: bRec.timeControl,
+                    challengerWallet: challenger,
+                    challengerName,
+                    challengerElo,
+                    expiresAt
+                });
+                sendSafe(ws, {
+                    type: 'BOUNTY_DUEL_SENT',
+                    duelId,
+                    bountyId: cleanBountyId,
+                    bountyTitle: bRec.title,
+                    rewardEth: bRec.rewardEth,
+                    creatorName: duel.creatorName,
+                    expiresAt
+                });
+                return;
+            }
+
+            if (type === 'BOUNTY_DUEL_CANCEL') {
+                const wallet = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
+                const duel = pendingBountyDuels.get(message.duelId);
+                if (!duel || duel.challengerWallet !== wallet) return;
+                if (duel.timeoutHandle) clearTimeout(duel.timeoutHandle);
+                pendingBountyDuels.delete(duel.duelId);
+                sendToAuthedWallet(duel.creatorWallet, { type: 'BOUNTY_DUEL_EXPIRED', duelId: duel.duelId });
+                return;
+            }
+
+            if (type === 'BOUNTY_DUEL_RESPOND') {
+                const wallet = ws.socialWallet ? ws.socialWallet.toLowerCase() : null;
+                const duel = pendingBountyDuels.get(message.duelId);
+                if (!duel) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'Bounty challenge expired or already closed.' });
+                    return;
+                }
+                if (duel.creatorWallet !== wallet) return;
+
+                if (duel.timeoutHandle) clearTimeout(duel.timeoutHandle);
+                pendingBountyDuels.delete(duel.duelId);
+
+                if (!message.accepted) {
+                    sendToAuthedWallet(duel.challengerWallet, {
+                        type: 'BOUNTY_DUEL_DECLINED',
+                        duelId: duel.duelId,
+                        creatorName: duel.creatorName
+                    });
+                    return;
+                }
+
+                const bRec = positionBounties.find(x => String(x.bountyId).toLowerCase() === duel.bountyId);
+                if (!bRec || !bRec.active || bRec.claimed) {
+                    sendSafe(ws, { type: 'ERROR', reason: 'This Position Bounty is no longer active.' });
+                    return;
+                }
+
+                // Verify still active on-chain before starting match
+                try {
+                    const chainB = await withTimeout(escrowContract.bounties(bRec.bountyId), 8000, 'bounties()');
+                    if (!chainB.active || chainB.claimed) {
+                        bRec.active = false;
+                        bRec.claimed = Boolean(chainB.claimed);
+                        saveBounties();
+                        broadcastBountiesList();
+                        sendSafe(ws, { type: 'ERROR', reason: 'Position Bounty is no longer active on-chain.' });
+                        return;
+                    }
+                } catch (_) {}
+
+                evictCompletedRoomsIfNeeded();
+                const tcCfg = getTimeControlConfig(bRec.timeControl);
+                const newMatchId = "0x" + crypto.randomBytes(32).toString('hex');
+                const creatorColor = bRec.creatorColor === 'b' ? 'b' : 'w';
+                const challengerColor = creatorColor === 'w' ? 'b' : 'w';
+
+                const whiteWallet = creatorColor === 'w' ? bRec.creator : duel.challengerWallet;
+                const blackWallet = creatorColor === 'b' ? bRec.creator : duel.challengerWallet;
+                const whiteUsername = creatorColor === 'w' ? duel.creatorName : duel.challengerName;
+                const blackUsername = creatorColor === 'b' ? duel.creatorName : duel.challengerName;
+
+                const room = createRoomInstance(newMatchId, {
+                    isPaidMode: false,
+                    isFreeMode: false,
+                    initialFen: bRec.fen,
+                    bountyId: bRec.bountyId,
+                    bountyTitle: bRec.title,
+                    bountyCreator: bRec.creator,
+                    bountyChallenger: duel.challengerWallet,
+                    bountyRewardEth: bRec.rewardEth,
+                    whiteTime: tcCfg.time,
+                    blackTime: tcCfg.time,
+                    whiteTimeMs: tcCfg.time * 1000,
+                    blackTimeMs: tcCfg.time * 1000,
+                    inc: tcCfg.inc,
+                    incMs: tcCfg.inc * 1000,
+                    timeControlName: tcCfg.name,
+                    whiteWallet,
+                    blackWallet,
+                    whiteUsername,
+                    blackUsername,
+                    openingTimerStart: Date.now()
+                });
+                rooms.set(newMatchId, room);
+
+                const commonPayload = {
+                    type: 'BOUNTY_MATCH_STARTED',
+                    matchId: newMatchId,
+                    bountyId: bRec.bountyId,
+                    bountyTitle: bRec.title,
+                    bountyRewardEth: bRec.rewardEth,
+                    bountyCreator: bRec.creator,
+                    bountyChallenger: duel.challengerWallet,
+                    initialFen: bRec.fen,
+                    timeControl: tcCfg.name
+                };
+
+                sendToAuthedWallet(bRec.creator, {
+                    ...commonPayload,
+                    color: creatorColor,
+                    opponentWallet: duel.challengerWallet,
+                    opponentName: duel.challengerName
+                });
+                sendToAuthedWallet(duel.challengerWallet, {
+                    ...commonPayload,
+                    color: challengerColor,
+                    opponentWallet: bRec.creator,
+                    opponentName: duel.creatorName
+                });
+
+                social.notifyPresenceChange(bRec.creator);
+                social.notifyPresenceChange(duel.challengerWallet);
                 return;
             }
 
@@ -2699,6 +3306,11 @@ server.on('connection', (ws, req) => {
                     ws._spectatorName = await resolveParticipantName(clientUsername, verifiedFreeWallet, clientGuestId, ws.sessionId);
                     sendSafe(ws, { type: 'SPECTATOR_MODE', matchId, sessionId: ws.sessionId });
                     sendSafe(ws, buildGameStateSnapshot(room));
+                    if (isV2Contract && room.isPaidMode) {
+                        fetchPredictionPoolSnapshot(matchId).then((pool) => {
+                            if (pool) sendSafe(ws, { type: 'PREDICTION_POOL_UPDATE', matchId, pool });
+                        }).catch(() => {});
+                    }
                     return;
                 }
 
@@ -3444,6 +4056,7 @@ async function gracefulShutdown(signal) {
     console.log(`[SHUTDOWN] Received ${signal}. Flushing persistent stores...`);
     try {
         await saveRatings();
+        await saveBounties();
         if (typeof social.flush === 'function') await social.flush();
     } catch (_) {}
     process.exit(0);
@@ -3454,6 +4067,7 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 (async function bootServer() {
     await initExternalStorage();
     await loadRatings();
+    await loadBounties();
     if (typeof social.init === 'function') await social.init();
     else if (typeof social.loadDb === 'function') await social.loadDb();
 
