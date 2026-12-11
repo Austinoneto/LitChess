@@ -150,7 +150,7 @@
         /* KPI Strip */
         .kpi-grid {
             display: grid;
-            grid-template-columns: repeat(6, 1fr);
+            grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
             gap: 12px;
             margin-bottom: 16px;
         }
@@ -542,6 +542,10 @@
                 <small>📢 Abuse Reports</small>
                 <strong id="kpi-abuse">0</strong>
             </div>
+            <div class="kpi-card kpi-blue">
+                <small>📩 Open Appeals</small>
+                <strong id="kpi-appeals">0</strong>
+            </div>
             <div class="kpi-card kpi-red">
                 <small>🚫 Banned Wallets</small>
                 <strong id="kpi-banned">0</strong>
@@ -566,6 +570,9 @@
             </button>
             <button type="button" class="tab-btn" data-tab="abuse">
                 📢 Abuse Reports <span id="tab-cnt-abuse" class="pill-count">0</span>
+            </button>
+            <button type="button" class="tab-btn" data-tab="appeals">
+                📩 Appeals <span id="tab-cnt-appeals" class="pill-count">0</span>
             </button>
             <button type="button" class="tab-btn" data-tab="wallets">
                 🛡️ Wallets &amp; Bans <span id="tab-cnt-wallets" class="pill-count">0</span>
@@ -607,6 +614,20 @@
             <div id="abuse-resolved-section" class="hidden" style="margin-top:20px;">
                 <h3 style="font-size:13.5px; margin:0 0 10px 0; color:#cbd5e1;">Recently Resolved Abuse Reports</h3>
                 <div id="abuse-resolved-wrap" class="table-wrap"></div>
+            </div>
+        </section>
+
+        <!-- PANE 2C: PLAYER APPEALS -->
+        <section id="pane-appeals" class="panel-box hidden">
+            <div class="section-head">
+                <h2>📩 Player Moderation Appeals</h2>
+                <small style="color:var(--muted);">Submitted by restricted or flagged wallets via their Moderation Inbox. Approving restores clean standing and notifies the player.</small>
+            </div>
+            <div id="appeals-list" class="item-list"></div>
+
+            <div id="appeals-resolved-section" class="hidden" style="margin-top:20px;">
+                <h3 style="font-size:13.5px; margin:0 0 10px 0; color:#cbd5e1;">Recently Reviewed Appeals</h3>
+                <div id="appeals-resolved-wrap" class="table-wrap"></div>
             </div>
         </section>
 
@@ -996,6 +1017,8 @@
             const flags = stateData.openFlags || [];
             const openAbuse = stateData.openAbuseReports || [];
             const resolvedAbuse = stateData.resolvedAbuseReports || [];
+            const openAppeals = stateData.openAppeals || [];
+            const resolvedAppeals = stateData.resolvedAppeals || [];
             const profiles = stateData.flaggedProfiles || [];
             const highAudits = stateData.recentHighRiskAudits || [];
             const allAudits = stateData.recentAudits || [];
@@ -1005,6 +1028,7 @@
             $('kpi-holds').textContent = holds.length;
             $('kpi-flags').textContent = flags.length;
             $('kpi-abuse').textContent = openAbuse.length;
+            $('kpi-appeals').textContent = openAppeals.length;
             $('kpi-banned').textContent = st.bannedCount ?? profiles.filter(p => p.status === 'banned').length;
             $('kpi-watch').textContent = (st.flaggedCount || 0) + (st.watchCount || 0);
             $('kpi-audits').textContent = st.totalAuditsCount ?? allAudits.length;
@@ -1021,6 +1045,10 @@
             abusePill.textContent = openAbuse.length;
             abusePill.classList.toggle('hot', openAbuse.length > 0);
 
+            const appealsPill = $('tab-cnt-appeals');
+            appealsPill.textContent = openAppeals.length;
+            appealsPill.classList.toggle('hot', openAppeals.length > 0);
+
             $('tab-cnt-wallets').textContent = profiles.length;
             $('tab-cnt-audits').textContent = highAudits.length;
             $('tab-cnt-history').textContent = resolvedHolds.length;
@@ -1028,6 +1056,7 @@
             renderHoldsPane(holds);
             renderFlagsPane(flags);
             renderAbusePane(openAbuse, resolvedAbuse);
+            renderAppealsPane(openAppeals, resolvedAppeals);
             renderWalletsPane(profiles);
             renderAuditsPane(auditFilterMode === 'high' ? highAudits : allAudits);
             renderHistoryPane(resolvedHolds);
@@ -1162,11 +1191,15 @@
                         </div>
                         ${auditHtml}
                         <div class="action-bar">
-                            <input type="text" class="note-inline" id="flag-note-${idx}" placeholder="Optional admin note...">
+                            <input type="text" class="note-inline" id="flag-note-${idx}" placeholder="Optional note (shown to warned/restricted player)...">
+                            <label style="display:inline-flex; align-items:center; gap:5px; margin:0; font-size:11px; color:var(--muted); cursor:pointer;">
+                                <input type="checkbox" id="flag-notify-dismiss-${idx}" style="width:auto;"> Notify reporter on dismiss
+                            </label>
                             <button type="button" class="btn-ghost btn-sm" data-inspect-flag="${idx}">🔍 Inspect Board</button>
                             <button type="button" class="btn-green btn-sm" data-flag-act="dismiss_flag" data-flag-idx="${idx}">✅ Dismiss (Clean)</button>
-                            <button type="button" class="btn-amber btn-sm" data-flag-act="flag_suspect" data-flag-idx="${idx}">⚠️ Mark Suspect Flagged</button>
-                            <button type="button" class="btn-red btn-sm" data-flag-act="confirm_violation" data-flag-idx="${idx}">🚫 Confirm Violation &amp; Ban</button>
+                            <button type="button" class="btn-amber btn-sm" data-flag-act="warn_suspect" data-flag-idx="${idx}">⚠️ Warn Player</button>
+                            <button type="button" class="btn-amber btn-sm" data-flag-act="flag_suspect" data-flag-idx="${idx}">🚩 Mark Flagged</button>
+                            <button type="button" class="btn-red btn-sm" data-flag-act="confirm_violation" data-flag-idx="${idx}">🚫 Confirm &amp; Ban</button>
                         </div>
                     </div>
                 `;
@@ -1197,16 +1230,21 @@
                     if (!f) return;
                     const act = btn.dataset.flagAct;
                     const note = ($(`flag-note-${idx}`)?.value || '').trim();
-                    if (act === 'confirm_violation' && !window.confirm(`Confirm violation and BAN ${f.suspectName} (${shortAddr(f.suspect)})?`)) return;
+                    const notifyReporter = Boolean($(`flag-notify-dismiss-${idx}`)?.checked);
+                    if (act === 'confirm_violation' && !window.confirm(`Confirm violation and BAN ${f.suspectName} (${shortAddr(f.suspect)})? Reporter will receive an anonymized update.`)) return;
 
                     btn.disabled = true;
                     try {
-                        if (act === 'flag_suspect') {
-                            await apiResolve({ action: 'confirm_violation', matchId: f.matchId, wallet: f.suspect, status: 'flagged', note: note || 'Flagged via opponent report' });
+                        if (act === 'warn_suspect') {
+                            await apiResolve({ action: 'send_warning', matchId: f.matchId, wallet: f.suspect, note, notifyReporter });
+                            showToast(`Warning delivered to ${f.suspectName}'s Moderation Inbox.`, 'ok');
+                        } else if (act === 'flag_suspect') {
+                            await apiResolve({ action: 'confirm_violation', matchId: f.matchId, wallet: f.suspect, status: 'flagged', note: note || 'Flagged via Fair-Play review' });
+                            showToast('Suspect flagged and notified.', 'ok');
                         } else {
-                            await apiResolve({ action: act, matchId: f.matchId, wallet: f.suspect, status: 'banned', note });
+                            await apiResolve({ action: act, matchId: f.matchId, wallet: f.suspect, status: 'banned', note, notifyReporter });
+                            showToast(act === 'confirm_violation' ? 'Suspect banned & anonymized reporter update sent.' : 'Flag dismissed.', 'ok');
                         }
-                        showToast('Flag resolved.', 'ok');
                         await refreshDashboard(true);
                     } catch (err) {
                         showToast('Action failed: ' + err.message, 'err');
@@ -1244,10 +1282,14 @@
                                 "${esc(r.reason)}"
                             </div>
                             <div class="action-bar">
-                                <input type="text" class="note-inline" id="abuse-note-${idx}" placeholder="Optional admin moderation note...">
+                                <input type="text" class="note-inline" id="abuse-note-${idx}" placeholder="Reason / warning text (sent to user if warned/restricted)...">
+                                <label style="display:inline-flex; align-items:center; gap:5px; margin:0; font-size:11px; color:var(--muted); cursor:pointer;">
+                                    <input type="checkbox" id="abuse-notify-dismiss-${idx}" style="width:auto;"> Notify reporter on dismiss/warn
+                                </label>
                                 <button type="button" class="btn-ghost btn-sm" data-abuse-inspect="${esc(r.target)}">👤 Inspect Wallet</button>
                                 <button type="button" class="btn-green btn-sm" data-abuse-act="dismiss_abuse_report" data-abuse-idx="${idx}">✅ Dismiss</button>
-                                <button type="button" class="btn-amber btn-sm" data-abuse-act="flag_abuse_wallet" data-abuse-idx="${idx}">⚠️ Flag Wallet</button>
+                                <button type="button" class="btn-amber btn-sm" data-abuse-act="warn_abuse_wallet" data-abuse-idx="${idx}">⚠️ Send Warning</button>
+                                <button type="button" class="btn-amber btn-sm" data-abuse-act="flag_abuse_wallet" data-abuse-idx="${idx}">🚩 Flag Wallet</button>
                                 <button type="button" class="btn-red btn-sm" data-abuse-act="ban_abuse_wallet" data-abuse-idx="${idx}">🚫 Ban Wallet</button>
                             </div>
                         </div>
@@ -1271,22 +1313,26 @@
                         if (!r) return;
                         const act = btn.dataset.abuseAct;
                         const note = ($(`abuse-note-${idx}`)?.value || '').trim();
+                        const notifyReporter = Boolean($(`abuse-notify-dismiss-${idx}`)?.checked);
 
                         if (act === 'ban_abuse_wallet') {
-                            if (!window.confirm(`Ban ${r.targetName} (${shortAddr(r.target)}) and close this abuse report?`)) return;
+                            if (!window.confirm(`Ban ${r.targetName} (${shortAddr(r.target)}) and notify the reporter anonymously?`)) return;
                         }
 
                         btn.disabled = true;
                         try {
                             if (act === 'dismiss_abuse_report') {
-                                await apiResolve({ action: 'dismiss_abuse_report', reportId: r.id, note });
-                                showToast('Abuse report dismissed.', 'ok');
+                                await apiResolve({ action: 'dismiss_abuse_report', reportId: r.id, note, notifyReporter });
+                                showToast(notifyReporter ? 'Report dismissed & neutral update sent to reporter.' : 'Abuse report dismissed.', 'ok');
+                            } else if (act === 'warn_abuse_wallet') {
+                                await apiResolve({ action: 'send_warning', reportId: r.id, wallet: r.target, note, notifyReporter });
+                                showToast(`Official warning delivered to ${r.targetName}'s inbox.`, 'ok');
                             } else if (act === 'flag_abuse_wallet') {
                                 await apiResolve({ action: 'action_abuse_report', reportId: r.id, wallet: r.target, status: 'flagged', note });
-                                showToast(`Flagged ${r.targetName} (${shortAddr(r.target)}) and closed report.`, 'ok');
+                                showToast(`Flagged ${r.targetName} (${shortAddr(r.target)}) & sent notices.`, 'ok');
                             } else {
                                 await apiResolve({ action: 'action_abuse_report', reportId: r.id, wallet: r.target, status: 'banned', note });
-                                showToast(`Banned ${r.targetName} (${shortAddr(r.target)}) and closed report.`, 'ok');
+                                showToast(`Banned ${r.targetName} (${shortAddr(r.target)}) & sent anonymized reporter update.`, 'ok');
                             }
                             await refreshDashboard(true);
                         } catch (err) {
@@ -1325,6 +1371,112 @@
                                     <td>${r.status === 'actioned' ? '<span class="badge badge-red">ACTIONED</span>' : '<span class="badge badge-muted">DISMISSED</span>'}</td>
                                     <td style="font-size:11px; color:var(--muted);">${esc(r.adminNote || '—')}</td>
                                     <td style="font-size:11px; color:var(--muted);">${esc(fmtTime(r.resolvedAt || r.createdAt))}</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                `;
+            }
+        }
+
+        function renderAppealsPane(openAppeals, resolvedAppeals) {
+            const box = $('appeals-list');
+            if (!openAppeals.length) {
+                box.innerHTML = '<div class="empty-state">✅ No open moderation appeals awaiting review.</div>';
+            } else {
+                box.innerHTML = openAppeals.map((a, idx) => {
+                    const blitzElo = a.ratings && a.ratings.blitz ? a.ratings.blitz : 2000;
+                    return `
+                        <div class="case-card sev-high">
+                            <div class="case-top">
+                                <div>
+                                    <div class="case-title">📩 Appeal from ${esc(a.username)} <span class="mono" style="color:#94a3b8; font-weight:500;">(${esc(shortAddr(a.wallet))})</span></div>
+                                    <div class="case-meta">
+                                        <span>Blitz: <strong>${blitzElo}</strong></span>
+                                        <span>• Audited: <strong>${a.gamesAudited ?? 0}g</strong> (${fmtNum(a.avgAccuracy, 1, '%')})</span>
+                                        <span>• Risk: <strong>${a.rollingRiskScore ?? 0}/100</strong></span>
+                                        <span>• Reports: <strong>${a.reportCount || 0}</strong></span>
+                                        <span>• Submitted: ${esc(fmtTime(a.createdAt))}</span>
+                                    </div>
+                                </div>
+                                <div>${statusBadgeHtml(a.currentStatus)}</div>
+                            </div>
+                            ${a.adminNote ? `<div style="font-size:11.5px; color:var(--muted);">Previous admin note: <strong style="color:#cbd5e1;">${esc(a.adminNote)}</strong></div>` : ''}
+                            <div style="background:#121622; border:1px solid #242d44; border-radius:8px; padding:10px 12px; font-size:12.5px; color:#e2e8f0; line-height:1.5;">
+                                <strong style="color:#60a5fa; font-size:11px; text-transform:uppercase; display:block; margin-bottom:4px;">Player Statement</strong>
+                                "${esc(a.message)}"
+                            </div>
+                            <div class="action-bar">
+                                <input type="text" class="note-inline" id="appeal-note-${idx}" placeholder="Response message sent to player's Moderation Inbox...">
+                                <button type="button" class="btn-ghost btn-sm" data-appeal-inspect="${esc(a.wallet)}">👤 Inspect Wallet</button>
+                                <button type="button" class="btn-green btn-sm" data-appeal-act="approved" data-appeal-idx="${idx}">✅ Approve &amp; Unban</button>
+                                <button type="button" class="btn-red btn-sm" data-appeal-act="denied" data-appeal-idx="${idx}">❌ Deny Appeal</button>
+                            </div>
+                        </div>
+                    `;
+                }).join('');
+
+                box.querySelectorAll('[data-appeal-inspect]').forEach((btn) => {
+                    btn.onclick = () => {
+                        const w = btn.dataset.appealInspect;
+                        if (!w) return;
+                        switchAdminTab('wallets');
+                        $('wallet-lookup-input').value = w;
+                        runWalletLookup();
+                    };
+                });
+
+                box.querySelectorAll('[data-appeal-act]').forEach((btn) => {
+                    btn.onclick = async () => {
+                        const idx = Number(btn.dataset.appealIdx);
+                        const a = (stateData.openAppeals || [])[idx];
+                        if (!a) return;
+                        const decision = btn.dataset.appealAct;
+                        const note = ($(`appeal-note-${idx}`)?.value || '').trim();
+                        const promptMsg = decision === 'approved'
+                            ? `Approve appeal and RESTORE ${a.username} (${shortAddr(a.wallet)}) to CLEAN standing?`
+                            : `Deny appeal and keep ${a.username} (${shortAddr(a.wallet)}) restricted?`;
+                        if (!window.confirm(promptMsg)) return;
+
+                        btn.disabled = true;
+                        try {
+                            await apiResolve({ action: 'resolve_appeal', appealId: a.id, decision, note });
+                            showToast(decision === 'approved' ? `Appeal approved — ${a.username} unbanned & notified!` : `Appeal denied & decision delivered to ${a.username}.`, 'ok');
+                            await refreshDashboard(true);
+                        } catch (err) {
+                            showToast('Failed to resolve appeal: ' + err.message, 'err');
+                            btn.disabled = false;
+                        }
+                    };
+                });
+            }
+
+            const resSec = $('appeals-resolved-section');
+            const resWrap = $('appeals-resolved-wrap');
+            if (!resolvedAppeals || !resolvedAppeals.length) {
+                resSec.classList.add('hidden');
+                resWrap.innerHTML = '';
+            } else {
+                resSec.classList.remove('hidden');
+                resWrap.innerHTML = `
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Player</th>
+                                <th>Appeal Statement</th>
+                                <th>Decision</th>
+                                <th>Admin Response</th>
+                                <th>Reviewed At</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${resolvedAppeals.map(a => `
+                                <tr>
+                                    <td><strong>${esc(a.username)}</strong><br><span class="mono" style="font-size:10.5px; color:var(--muted);">${esc(shortAddr(a.wallet))}</span></td>
+                                    <td style="max-width:240px;">${esc(a.message)}</td>
+                                    <td>${a.status === 'approved' ? '<span class="badge badge-green">✅ APPROVED</span>' : '<span class="badge badge-red">❌ DENIED</span>'}</td>
+                                    <td style="font-size:11px; color:var(--muted);">${esc(a.adminResponse || '—')}</td>
+                                    <td style="font-size:11px; color:var(--muted);">${esc(fmtTime(a.resolvedAt || a.createdAt))}</td>
                                 </tr>
                             `).join('')}
                         </tbody>
@@ -1434,8 +1586,9 @@
                     <div class="action-bar" style="margin-top:10px;">
                         <input type="text" class="note-inline" id="lookup-admin-note" value="${esc(p.adminNote || '')}" placeholder="Internal admin note...">
                         <button type="button" class="btn-green btn-sm" data-lk-status="clean">🔓 Set Clean (Unban)</button>
+                        <button type="button" class="btn-amber btn-sm" id="btn-lk-send-warning">⚠️ Send Warning</button>
                         <button type="button" class="btn-ghost btn-sm" data-lk-status="watch">👀 Watch</button>
-                        <button type="button" class="btn-amber btn-sm" data-lk-status="flagged">⚠️ Flagged</button>
+                        <button type="button" class="btn-amber btn-sm" data-lk-status="flagged">🚩 Flagged</button>
                         <button type="button" class="btn-red btn-sm" data-lk-status="banned">🚫 Ban Wallet</button>
                     </div>
                     ${audits.length ? `
@@ -1463,6 +1616,25 @@
                     ` : ''}
                 `;
                 resBox.classList.remove('hidden');
+
+                const warnBtn = $('btn-lk-send-warning');
+                if (warnBtn) {
+                    warnBtn.onclick = async () => {
+                        const note = ($('lookup-admin-note')?.value || '').trim();
+                        const finalMsg = note || window.prompt(`Enter warning message to send to ${p.username}'s Moderation Inbox:`, 'Please follow LitChess Community & Fair-Play guidelines.');
+                        if (finalMsg === null) return;
+                        warnBtn.disabled = true;
+                        try {
+                            await apiResolve({ action: 'send_warning', wallet: p.wallet, note: finalMsg });
+                            showToast(`Warning delivered to ${p.username}.`, 'ok');
+                            await refreshDashboard(true);
+                            await runWalletLookup();
+                        } catch (err) {
+                            showToast('Failed: ' + err.message, 'err');
+                            warnBtn.disabled = false;
+                        }
+                    };
+                }
 
                 resBox.querySelectorAll('[data-lk-status]').forEach((btn) => {
                     btn.onclick = async () => {
@@ -1864,7 +2036,7 @@
         function switchAdminTab(tabName) {
             activeTab = tabName;
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tabName));
-            ['holds', 'flags', 'abuse', 'wallets', 'audits', 'history'].forEach(t => {
+            ['holds', 'flags', 'abuse', 'appeals', 'wallets', 'audits', 'history'].forEach(t => {
                 $('pane-' + t).classList.toggle('hidden', t !== activeTab);
             });
         }

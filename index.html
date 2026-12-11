@@ -387,6 +387,37 @@
         </div>
     </div>
 
+    <!-- MODERATION INBOX & APPEALS MODAL -->
+    <div id="moderation-inbox-modal" class="modal-backdrop hidden-element">
+        <div class="modal-card mod-inbox-modal-card">
+            <div class="profile-modal-top">
+                <div class="prof-header-left">
+                    <h2 style="margin:0; font-size:17px;">🛡️ Moderation &amp; Fair-Play Inbox</h2>
+                    <small style="color:#94a3b8; font-size:11.5px;">Official account standing, report outcomes, payout rulings &amp; appeals</small>
+                </div>
+                <button id="btn-close-mod-modal" class="btn-modal-close" title="Close">✕</button>
+            </div>
+
+            <div id="mod-standing-bar" class="mod-standing-bar standing-clean">
+                <div class="mod-standing-left">
+                    <strong id="mod-standing-label">✅ Clean Standing</strong>
+                    <small id="mod-standing-sub">Your wallet is in good standing across all LitChess arenas.</small>
+                </div>
+                <button id="btn-mod-mark-all-read" class="btn-mini-ghost hidden-element" type="button">✓ Mark All Read</button>
+            </div>
+
+            <div id="mod-appeal-section" class="mod-appeal-box hidden-element"></div>
+
+            <div class="social-subhead" style="margin-top:10px;">
+                <span>Official Notices</span>
+                <small id="mod-notices-count" class="muted-counter">0 notices</small>
+            </div>
+            <div id="mod-notices-list" class="mod-notices-scroll">
+                <div class="social-empty-state">No moderation notices. You're all clear!</div>
+            </div>
+        </div>
+    </div>
+
     <!-- ====================== HOMEPAGE VIEW ====================== -->
     <div id="home-view-container" class="hero">
         <div class="landing-top-bar">
@@ -401,7 +432,7 @@
                 <button id="btn-open-vault-home" class="btn-vault-pill hidden-element" title="Manage Non-Custodial Session Vault">
                     🏦 Vault: <span id="vault-bal-pill-home">0.00</span> zkLTC
                 </button>
-                <button id="btn-social-bell-home" class="btn-social-bell" title="Notifications &amp; Claimable Stakes">
+                <button id="btn-social-bell-home" class="btn-social-bell" title="Notifications, Moderation Inbox &amp; Claimable Stakes">
                     🔔 <span id="social-bell-badge-home" class="notif-pill hidden-element">0</span>
                 </button>
                 <div id="home-social-popover" class="home-social-popover hidden-element"></div>
@@ -528,6 +559,16 @@
                     </span>
                 </button>
                 <div id="arena-claims-drawer" class="claims-notif-drawer hidden-element"></div>
+            </div>
+
+            <div id="arena-mod-wrapper" class="mod-notif-wrapper hidden-element">
+                <button id="btn-open-mod-inbox-arena" class="mod-notif-bar" type="button" title="View Moderation Notices, Report Updates &amp; Appeals">
+                    <span class="mod-bar-left">🛡️ <span id="arena-mod-bar-label">Moderation Inbox</span></span>
+                    <span class="claims-bar-right">
+                        <span id="badge-mod-arena" class="notif-pill hidden-element">0</span>
+                        <span>›</span>
+                    </span>
+                </button>
             </div>
 
             <div class="social-tabs" role="tablist">

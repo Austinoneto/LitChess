@@ -964,3 +964,301 @@
     border-color: #34d399;
     color: #ecfdf5;
 }
+
+
+/* ============================================================================
+   MODERATION INBOX, REPORTER UPDATES & APPEALS UI
+   ============================================================================ */
+.mod-notif-wrapper {
+    margin-bottom: 8px;
+}
+
+.mod-notif-bar {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 10px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    font-weight: 800;
+    cursor: pointer;
+    border: 1.5px solid #3b82f6;
+    background: linear-gradient(135deg, rgba(59, 130, 246, 0.2), rgba(30, 41, 59, 0.45));
+    color: #e0f2fe;
+    transition: background 0.15s, border-color 0.15s;
+}
+
+.mod-notif-bar:hover {
+    filter: brightness(1.12);
+}
+
+.mod-notif-bar.mod-bar-warn {
+    border-color: #f59e0b;
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.22), rgba(180, 83, 9, 0.18));
+    color: #fef3c7;
+}
+
+.mod-notif-bar.mod-bar-danger {
+    border-color: #ef4444;
+    background: linear-gradient(135deg, rgba(239, 68, 68, 0.28), rgba(127, 29, 29, 0.28));
+    color: #fee2e2;
+    box-shadow: 0 0 14px rgba(239, 68, 68, 0.28);
+}
+
+.mod-bar-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.popover-mod-section {
+    border-bottom: 1px solid #282e42;
+    padding-bottom: 8px;
+    margin-bottom: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.popover-mod-alert {
+    border: 1px solid #f59e0b !important;
+    background: rgba(245, 158, 11, 0.12) !important;
+    cursor: pointer;
+}
+
+.popover-mod-alert.sev-danger {
+    border-color: #ef4444 !important;
+    background: rgba(239, 68, 68, 0.16) !important;
+}
+
+.popover-mod-row {
+    border-left: 3px solid #60a5fa !important;
+    cursor: pointer;
+}
+
+.popover-mod-footer {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid #282e42;
+}
+
+.btn-popover-mod-inbox {
+    width: 100%;
+    background: #1b2234;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    padding: 7px 10px;
+    border-radius: 7px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+}
+
+.btn-popover-mod-inbox:hover {
+    border-color: #60a5fa;
+    background: #232d45;
+    color: #ffffff;
+}
+
+.mod-inbox-modal-card {
+    max-width: 560px;
+    width: 100%;
+}
+
+.mod-standing-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 13px;
+    border-radius: 9px;
+    margin: 10px 0;
+    border: 1px solid #282e42;
+    background: #0d111a;
+}
+
+.mod-standing-left {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.mod-standing-left strong {
+    font-size: 13px;
+}
+
+.mod-standing-left small {
+    font-size: 11.5px;
+    color: #94a3b8;
+    line-height: 1.35;
+}
+
+.mod-standing-bar.standing-clean {
+    border-color: rgba(16, 185, 129, 0.55);
+    background: rgba(16, 185, 129, 0.1);
+}
+.mod-standing-bar.standing-clean strong { color: #34d399; }
+
+.mod-standing-bar.standing-watch {
+    border-color: rgba(59, 130, 246, 0.55);
+    background: rgba(59, 130, 246, 0.1);
+}
+.mod-standing-bar.standing-watch strong { color: #60a5fa; }
+
+.mod-standing-bar.standing-flagged {
+    border-color: rgba(245, 158, 11, 0.65);
+    background: rgba(245, 158, 11, 0.12);
+}
+.mod-standing-bar.standing-flagged strong { color: #fbbf24; }
+
+.mod-standing-bar.standing-banned {
+    border-color: rgba(239, 68, 68, 0.75);
+    background: rgba(239, 68, 68, 0.14);
+}
+.mod-standing-bar.standing-banned strong { color: #f87171; }
+
+.mod-appeal-box {
+    background: #0b0e16;
+    border: 1px solid #2f3b59;
+    border-radius: 9px;
+    padding: 11px 12px;
+    margin-bottom: 10px;
+}
+
+.mod-appeal-head {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 8px;
+}
+
+.mod-appeal-head strong {
+    font-size: 12.5px;
+    color: #93c5fd;
+}
+
+.mod-appeal-head small {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+#mod-appeal-input {
+    width: 100%;
+    background: #07090f;
+    color: #f1f5f9;
+    border: 1px solid #2b354f;
+    border-radius: 7px;
+    padding: 8px 10px;
+    font-size: 12px;
+    resize: vertical;
+    font-family: inherit;
+    outline: none;
+}
+
+#mod-appeal-input:focus {
+    border-color: #60a5fa;
+}
+
+.mod-appeal-status {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 9px 10px;
+    border-radius: 7px;
+    border: 1px solid #334155;
+    background: #121724;
+    font-size: 12px;
+}
+
+.mod-appeal-status small {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+.mod-appeal-status.appeal-pending { border-color: #3b82f6; }
+.mod-appeal-status.appeal-approved { border-color: #10b981; }
+.mod-appeal-status.appeal-denied { border-color: #ef4444; }
+
+.mod-appeal-quote {
+    margin-top: 4px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: #080a10;
+    color: #cbd5e1;
+    font-size: 11.5px;
+    line-height: 1.4;
+}
+
+.mod-notices-scroll {
+    max-height: 290px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 6px;
+    padding-right: 2px;
+}
+
+.mod-notice-card {
+    background: #0b0e16;
+    border: 1px solid #232b40;
+    border-left: 4px solid #3b82f6;
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+}
+
+.mod-notice-card:hover {
+    background: #121726;
+}
+
+.mod-notice-card.is-unread {
+    background: #11182b;
+    border-color: #3b4b73;
+}
+
+.mod-notice-card.sev-danger { border-left-color: #ef4444; }
+.mod-notice-card.sev-warn { border-left-color: #f59e0b; }
+.mod-notice-card.sev-success { border-left-color: #10b981; }
+.mod-notice-card.sev-info { border-left-color: #60a5fa; }
+
+.mod-notice-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+}
+
+.mod-notice-title {
+    font-size: 12.5px;
+    color: #f8fafc;
+}
+
+.mod-notice-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    color: #94a3b8;
+    font-size: 10.5px;
+}
+
+.mod-notice-body {
+    font-size: 12px;
+    color: #cbd5e1;
+    line-height: 1.45;
+}
+
+.mod-notice-match {
+    font-size: 10.5px;
+    color: #94a3b8;
+}

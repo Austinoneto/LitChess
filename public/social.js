@@ -36,6 +36,10 @@
         clubsList: [],
         activityFeed: [],
         leaderboard: [],
+        moderationNotices: [],
+        unreadModerationTotal: 0,
+        fairPlayStatus: 'clean',
+        myActiveAppeal: null,
         activeTab: 'friends',
         activeDmPartner: null,
         activeProfile: null,
@@ -461,18 +465,54 @@
         drawer.html(items.map(buildClaimCardHtml).join(''));
     }
 
+    function renderArenaModerationBar() {
+        const wrap = $('#arena-mod-wrapper');
+        const bar = $('#btn-open-mod-inbox-arena');
+        const badge = $('#badge-mod-arena');
+        const lbl = $('#arena-mod-bar-label');
+        if (!wrap.length) return;
+
+        const modUnread = state.unreadModerationTotal || 0;
+        const status = state.fairPlayStatus || 'clean';
+        const isRestricted = status === 'banned' || status === 'flagged';
+        const hasNotices = (state.moderationNotices || []).length > 0;
+        const showBar = Boolean(state.authedWallet && (modUnread > 0 || isRestricted || hasNotices || state.myActiveAppeal));
+
+        wrap.toggleClass('hidden-element', !showBar);
+        if (!showBar) return;
+
+        bar.removeClass('mod-bar-danger mod-bar-warn mod-bar-info');
+        if (status === 'banned') {
+            bar.addClass('mod-bar-danger');
+            lbl.text('Account Restricted — Appeal');
+        } else if (status === 'flagged') {
+            bar.addClass('mod-bar-warn');
+            lbl.text('Under Fair-Play Review');
+        } else if (modUnread > 0) {
+            bar.addClass('mod-bar-warn');
+            lbl.text('Moderation Update');
+        } else {
+            bar.addClass('mod-bar-info');
+            lbl.text('Moderation Inbox');
+        }
+
+        badge.text(modUnread).toggleClass('hidden-element', modUnread === 0);
+    }
+
     function updateNotificationBadges() {
         const reqCount = state.incomingRequests.length;
         const dmCount = state.unreadDmTotal || 0;
         const chCount = state.activeIncomingChallenge ? 1 : 0;
         const claimCount = getVisibleClaimableItems().length;
-        const total = reqCount + dmCount + chCount + claimCount;
+        const modCount = state.unreadModerationTotal || 0;
+        const total = reqCount + dmCount + chCount + claimCount + modCount;
 
         $('#badge-tab-requests').text(reqCount).toggleClass('hidden-element', reqCount === 0);
         $('#badge-tab-dms').text(dmCount).toggleClass('hidden-element', dmCount === 0);
         $('#social-bell-badge-home').text(total).toggleClass('hidden-element', total === 0);
 
         renderArenaClaimsDrawer();
+        renderArenaModerationBar();
         renderHomePopover();
     }
 
@@ -484,7 +524,7 @@
         const ctx = getBridge().getContext ? getBridge().getContext() : {};
         const connectedWallet = state.authedWallet || ctx.wallet;
         if (!connectedWallet) {
-            box.html('<div class="popover-title">Notifications &amp; Claims</div><div class="social-empty-state">Connect your wallet to see claimable stakes, friend requests, and DMs.</div>');
+            box.html('<div class="popover-title">Notifications &amp; Claims</div><div class="social-empty-state">Connect your wallet to see claimable stakes, moderation updates, friend requests, and DMs.</div>');
             return;
         }
 
@@ -497,6 +537,33 @@
             html += '<div class="popover-claims-section">';
             claimItems.forEach(item => {
                 html += buildClaimCardHtml(item);
+            });
+            html += '</div>';
+        }
+
+        const unreadModNotices = (state.moderationNotices || []).filter(n => !n.readAt);
+        const fpStatus = state.fairPlayStatus || 'clean';
+        if (unreadModNotices.length > 0 || fpStatus === 'banned' || fpStatus === 'flagged') {
+            hasItems = true;
+            html += '<div class="popover-mod-section">';
+            if (fpStatus === 'banned' || fpStatus === 'flagged') {
+                const stText = fpStatus === 'banned' ? '🚫 Account Restricted — Tap to View / Appeal' : '⚠️ Account Under Fair-Play Review';
+                html += `
+                    <div class="social-row popover-mod-alert ${fpStatus === 'banned' ? 'sev-danger' : 'sev-warn'}" data-open-mod-inbox="1">
+                        <div class="social-row-info">
+                            <div class="social-row-title">${stText}</div>
+                            <div class="social-row-sub">Open your Moderation Inbox for details &amp; formal appeals</div>
+                        </div>
+                    </div>`;
+            }
+            unreadModNotices.slice(0, 3).forEach(n => {
+                html += `
+                    <div class="social-row popover-mod-row" data-open-mod-inbox="1">
+                        <div class="social-row-info">
+                            <div class="social-row-title">${esc(n.title)} <span class="tab-badge">NEW</span></div>
+                            <div class="social-row-sub">${esc(n.body)}</div>
+                        </div>
+                    </div>`;
             });
             html += '</div>';
         }
@@ -536,7 +603,143 @@
             html += '<div class="social-empty-state">All caught up! No unread notifications.</div>';
         }
 
+        const unreadModCount = state.unreadModerationTotal || 0;
+        html += `
+            <div class="popover-mod-footer">
+                <button type="button" class="btn-popover-mod-inbox" data-open-mod-inbox="1">
+                    🛡️ Moderation &amp; Appeals Inbox ${unreadModCount > 0 ? `<span class="tab-badge">${unreadModCount}</span>` : ''}
+                </button>
+            </div>`;
+
         box.html(html);
+    }
+
+    // =========================================================================
+    // 3B. MODERATION INBOX & APPEALS MODAL RENDERER
+    // =========================================================================
+    function renderModerationInbox() {
+        const statusBar = $('#mod-standing-bar');
+        const labelEl = $('#mod-standing-label');
+        const subEl = $('#mod-standing-sub');
+        const appealBox = $('#mod-appeal-section');
+        const listEl = $('#mod-notices-list');
+        const countEl = $('#mod-notices-count');
+        const markAllBtn = $('#btn-mod-mark-all-read');
+        if (!statusBar.length) return;
+
+        const status = state.fairPlayStatus || 'clean';
+        const notices = state.moderationNotices || [];
+        const unreadCount = state.unreadModerationTotal || 0;
+        const appeal = state.myActiveAppeal || null;
+
+        statusBar.removeClass('standing-clean standing-watch standing-flagged standing-banned');
+        if (status === 'banned') {
+            statusBar.addClass('standing-banned');
+            labelEl.text('🚫 Account Restricted / Banned');
+            subEl.text('Matchmaking, staked play, and bounties are paused. Review notices below or submit a formal appeal.');
+        } else if (status === 'flagged') {
+            statusBar.addClass('standing-flagged');
+            labelEl.text('⚠️ Under Fair-Play / Moderation Review');
+            subEl.text('Staked payouts may undergo manual verification. You can submit an explanation via Appeal below.');
+        } else if (status === 'watch') {
+            statusBar.addClass('standing-watch');
+            labelEl.text('👀 Account on Watchlist');
+            subEl.text('Full access active. Please adhere strictly to LitChess Community & Fair-Play Guidelines.');
+        } else {
+            statusBar.addClass('standing-clean');
+            labelEl.text('✅ Clean Standing');
+            subEl.text('Your wallet is in good standing across all LitChess arenas.');
+        }
+
+        markAllBtn.toggleClass('hidden-element', unreadCount === 0);
+
+        // Render Appeals section for restricted/flagged accounts or recent appeal outcome
+        const isRestricted = status === 'banned' || status === 'flagged';
+        if (!isRestricted && !appeal) {
+            appealBox.addClass('hidden-element').empty();
+        } else {
+            let appealHtml = '';
+            if (appeal && appeal.status === 'open') {
+                appealHtml = `
+                    <div class="mod-appeal-status appeal-pending">
+                        <strong>📩 Appeal Under Review</strong>
+                        <small>Submitted ${esc(timeAgo(appeal.createdAt))} — Our moderation team will send the ruling to this inbox.</small>
+                        <div class="mod-appeal-quote">"${esc(appeal.message)}"</div>
+                    </div>`;
+            } else if (appeal && appeal.status === 'approved') {
+                appealHtml = `
+                    <div class="mod-appeal-status appeal-approved">
+                        <strong>✅ Appeal Approved</strong>
+                        <small>Reviewed ${esc(timeAgo(appeal.resolvedAt || appeal.createdAt))}</small>
+                        ${appeal.adminResponse ? `<div class="mod-appeal-quote">${esc(appeal.adminResponse)}</div>` : ''}
+                    </div>`;
+            } else {
+                let priorDeniedHtml = '';
+                let inCooldown = false;
+                if (appeal && appeal.status === 'denied') {
+                    const elapsed = Date.now() - Number(appeal.resolvedAt || 0);
+                    inCooldown = elapsed < 24 * 60 * 60 * 1000;
+                    priorDeniedHtml = `
+                        <div class="mod-appeal-status appeal-denied" style="margin-bottom:8px;">
+                            <strong>❌ Previous Appeal Denied</strong>
+                            <small>Reviewed ${esc(timeAgo(appeal.resolvedAt || appeal.createdAt))}</small>
+                            ${appeal.adminResponse ? `<div class="mod-appeal-quote">${esc(appeal.adminResponse)}</div>` : ''}
+                        </div>`;
+                }
+
+                if (isRestricted && !inCooldown) {
+                    appealHtml = `
+                        ${priorDeniedHtml}
+                        <div class="mod-appeal-form">
+                            <div class="mod-appeal-head">
+                                <strong>📩 Submit a Formal Appeal</strong>
+                                <small>Explain your case clearly (12–500 chars). One active appeal per account.</small>
+                            </div>
+                            <textarea id="mod-appeal-input" rows="3" maxlength="500" placeholder="Explain why you believe this restriction or warning should be reconsidered..."></textarea>
+                            <div style="display:flex; justify-content:flex-end; margin-top:7px;">
+                                <button type="button" id="btn-mod-appeal-submit" class="btn-cta-launch" style="width:auto; padding:7px 14px; font-size:12px;">📩 Submit Appeal</button>
+                            </div>
+                        </div>`;
+                } else {
+                    appealHtml = priorDeniedHtml + (isRestricted ? '<small style="color:#94a3b8; display:block;">A new appeal may be submitted 24 hours after a denial.</small>' : '');
+                }
+            }
+            appealBox.html(appealHtml).removeClass('hidden-element');
+        }
+
+        // Render Notices list
+        countEl.text(`${notices.length} notice${notices.length === 1 ? '' : 's'}${unreadCount > 0 ? ` (${unreadCount} unread)` : ''}`);
+        if (!notices.length) {
+            listEl.html('<div class="social-empty-state">No moderation notices yet. Updates on reports you filed or account notices will appear here.</div>');
+            return;
+        }
+
+        listEl.html(notices.map(n => {
+            const sev = ['danger', 'warn', 'success', 'info'].includes(n.severity) ? n.severity : 'info';
+            const unreadCls = n.readAt ? '' : 'is-unread';
+            return `
+                <div class="mod-notice-card sev-${sev} ${unreadCls}" data-mod-notice-id="${esc(n.id)}">
+                    <div class="mod-notice-top">
+                        <strong class="mod-notice-title">${esc(n.title)}</strong>
+                        <span class="mod-notice-meta">
+                            ${!n.readAt ? '<span class="tab-badge">UNREAD</span>' : ''}
+                            <small>${esc(timeAgo(n.createdAt))}</small>
+                        </span>
+                    </div>
+                    <div class="mod-notice-body">${esc(n.body)}</div>
+                    ${n.matchId ? `<div class="mod-notice-match">Match: <span class="mono">${esc(shortWallet(n.matchId))}</span></div>` : ''}
+                </div>`;
+        }).join(''));
+    }
+
+    function openModerationInbox() {
+        $('#home-social-popover').addClass('hidden-element');
+        if (!state.authedWallet) {
+            notifyToast('Connect your Web3 wallet to view your Moderation & Appeals Inbox.', 'warn');
+            return;
+        }
+        renderModerationInbox();
+        $('#moderation-inbox-modal').removeClass('hidden-element');
     }
 
     // =========================================================================
@@ -1437,6 +1640,10 @@
                 state.unreadDmTotal = data.unreadDmTotal || 0;
                 state.myClub = data.myClub || null;
                 state.activityFeed = data.activityFeed || [];
+                state.moderationNotices = Array.isArray(data.moderationNotices) ? data.moderationNotices : [];
+                state.unreadModerationTotal = Number(data.unreadModerationTotal || 0);
+                state.fairPlayStatus = data.fairPlayStatus || 'clean';
+                state.myActiveAppeal = data.myActiveAppeal || null;
                 if (state.authedWallet) {
                     mergeClaims(state.authedWallet, data.pendingClaims || []);
                     setTimeout(() => verifyPendingClaimsOnChain(), 400);
@@ -1452,6 +1659,9 @@
                 renderDmThreads();
                 renderClubsView();
                 renderActivityFeed();
+                if (!$('#moderation-inbox-modal').hasClass('hidden-element')) {
+                    renderModerationInbox();
+                }
                 updateNotificationBadges();
 
                 if (typeof window.updateProfileRatingsDisplay === 'function') {
@@ -1652,6 +1862,58 @@
                     notifyToast('📜 Match PGN archived forever on Arweave!', 'success', 4500);
                     if (state.activeProfile && !$('#player-profile-modal').hasClass('hidden-element')) {
                         sendSocial({ type: 'GET_PROFILE', wallet: state.activeProfile.wallet });
+                    }
+                }
+                return true;
+
+            case 'MODERATION_NOTICE':
+                if (data.notice) {
+                    state.moderationNotices = [
+                        data.notice,
+                        ...(state.moderationNotices || []).filter(n => n.id !== data.notice.id)
+                    ].slice(0, 30);
+                    if (typeof data.unreadModerationTotal === 'number') {
+                        state.unreadModerationTotal = data.unreadModerationTotal;
+                    } else {
+                        state.unreadModerationTotal = state.moderationNotices.filter(n => !n.readAt).length;
+                    }
+                    if (data.fairPlayStatus) {
+                        state.fairPlayStatus = data.fairPlayStatus;
+                    }
+                    playNotifSound();
+                    const toastKind = data.notice.severity === 'danger'
+                        ? 'error'
+                        : (data.notice.severity === 'success' ? 'success' : (data.notice.severity === 'warn' ? 'warn' : 'info'));
+                    notifyToast(`${data.notice.title} — Open 🛡️ Moderation Inbox for details.`, toastKind, 6500);
+                    updateNotificationBadges();
+                    if (!$('#moderation-inbox-modal').hasClass('hidden-element')) {
+                        renderModerationInbox();
+                    }
+                }
+                return true;
+
+            case 'MODERATION_READ_SYNC':
+                if (data.noticeId) {
+                    const target = (state.moderationNotices || []).find(n => String(n.id) === String(data.noticeId));
+                    if (target && !target.readAt) target.readAt = Date.now();
+                } else {
+                    const nowTs = Date.now();
+                    (state.moderationNotices || []).forEach(n => { if (!n.readAt) n.readAt = nowTs; });
+                }
+                state.unreadModerationTotal = typeof data.unreadModerationTotal === 'number'
+                    ? data.unreadModerationTotal
+                    : (state.moderationNotices || []).filter(n => !n.readAt).length;
+                updateNotificationBadges();
+                if (!$('#moderation-inbox-modal').hasClass('hidden-element')) {
+                    renderModerationInbox();
+                }
+                return true;
+
+            case 'MODERATION_APPEAL_ACK':
+                if (data.appeal) {
+                    state.myActiveAppeal = data.appeal;
+                    if (!$('#moderation-inbox-modal').hasClass('hidden-element')) {
+                        renderModerationInbox();
                     }
                 }
                 return true;
@@ -1983,6 +2245,39 @@
                 dms: $('#privacy-dms-select').val()
             });
         });
+
+        // Moderation Inbox & Appeals UI events
+        $('#btn-open-mod-inbox-arena').click(() => openModerationInbox());
+        $(document).on('click', '[data-open-mod-inbox]', () => openModerationInbox());
+        $('#btn-close-mod-modal').click(() => $('#moderation-inbox-modal').addClass('hidden-element'));
+        $('#moderation-inbox-modal').click(function (e) {
+            if (e.target === this) $(this).addClass('hidden-element');
+        });
+
+        $('#btn-mod-mark-all-read').click(() => {
+            if (!state.authedWallet) return;
+            sendSocial({ type: 'MODERATION_MARK_READ' });
+        });
+
+        $(document).on('click', '[data-mod-notice-id]', function () {
+            const nid = String($(this).data('mod-notice-id') || '');
+            if (!nid || !state.authedWallet) return;
+            const rec = (state.moderationNotices || []).find(n => String(n.id) === nid);
+            if (rec && !rec.readAt) {
+                sendSocial({ type: 'MODERATION_MARK_READ', noticeId: nid });
+            }
+        });
+
+        $(document).on('click', '#btn-mod-appeal-submit', function () {
+            if (!state.authedWallet) return;
+            const msg = String($('#mod-appeal-input').val() || '').trim();
+            if (msg.length < 12) {
+                notifyToast('Please explain your appeal in at least 12 characters.', 'warn');
+                return;
+            }
+            $(this).prop('disabled', true).text('Submitting...');
+            sendSocial({ type: 'MODERATION_APPEAL_SUBMIT', message: msg });
+        });
     }
 
     // =========================================================================
@@ -2013,6 +2308,11 @@
                 state.pendingClaims = [];
                 state.escrowClaimableEth = null;
                 state.myClub = null;
+                state.moderationNotices = [];
+                state.unreadModerationTotal = 0;
+                state.fairPlayStatus = 'clean';
+                state.myActiveAppeal = null;
+                $('#moderation-inbox-modal').addClass('hidden-element');
                 renderFriendsAndFollowing();
                 renderRequestsAndBlocked();
                 renderDmThreads();
@@ -2044,6 +2344,7 @@
         },
         handleMessage,
         openProfile: openPlayerProfile,
+        openModerationInbox,
         isFriend(wallet) {
             if (!wallet) return false;
             const w = wallet.toLowerCase();

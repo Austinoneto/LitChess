@@ -1364,14 +1364,134 @@ const httpServer = http.createServer(async (req, res) => {
                 const body = await readJsonBodyLimited(req);
                 const action = String(body.action || '');
                 const note = String(body.note || '').slice(0, 240);
+                const notifyReporterOnDismiss = Boolean(body.notifyReporter);
+
+                const notifyUserStatusTransition = (wallet, prevStatus, nextStatus, reasonText) => {
+                    if (!wallet || typeof social.pushModerationNotice !== 'function') return;
+                    const cleanReason = String(reasonText || '').trim();
+                    if (nextStatus === 'banned' && prevStatus !== 'banned') {
+                        social.pushModerationNotice(wallet, {
+                            category: 'restriction',
+                            severity: 'danger',
+                            title: '🚫 Account Restricted — Fair-Play / Moderation Policy',
+                            body: cleanReason
+                                ? `Your wallet has been restricted from matchmaking and staked play. Reason: ${cleanReason}. If you believe this was a mistake, you may submit a formal appeal below.`
+                                : 'Your wallet has been restricted from matchmaking and staked play due to a Fair-Play or Community Policy violation. If you believe this was a mistake, you may submit a formal appeal below.',
+                            canAppeal: true
+                        });
+                    } else if (nextStatus === 'flagged' && prevStatus !== 'flagged' && prevStatus !== 'banned') {
+                        social.pushModerationNotice(wallet, {
+                            category: 'restriction',
+                            severity: 'warn',
+                            title: '⚠️ Account Placed Under Fair-Play Review',
+                            body: cleanReason
+                                ? `Your account has been placed under moderation review (${cleanReason}). Staked payouts may undergo manual verification. You can submit an explanation via Appeal below.`
+                                : 'Your account has been placed under moderation review. Staked payouts may undergo manual verification. You can submit an explanation via Appeal below.',
+                            canAppeal: true
+                        });
+                    } else if (nextStatus === 'clean' && (prevStatus === 'banned' || prevStatus === 'flagged')) {
+                        social.pushModerationNotice(wallet, {
+                            category: 'restored',
+                            severity: 'success',
+                            title: '✅ Account Restored to Clean Standing',
+                            body: cleanReason
+                                ? `LitChess Moderation has restored your account to full standing. Note: ${cleanReason}`
+                                : 'LitChess Moderation has restored your account to full standing. You may resume normal play.',
+                            canAppeal: false
+                        });
+                    }
+                    if (typeof social.pushSyncToWallet === 'function') {
+                        social.pushSyncToWallet(wallet);
+                    }
+                };
+
+                if (action === 'resolve_appeal') {
+                    const appealId = String(body.appealId || '').trim();
+                    const decision = String(body.decision || '').trim();
+                    if (!appealId || !['approved', 'denied'].includes(decision)) {
+                        res.writeHead(400, jsonHeaders);
+                        res.end(JSON.stringify({ error: 'appealId and decision (approved|denied) are required.' }));
+                        return;
+                    }
+                    const resolvedAppeal = typeof social.resolveModerationAppeal === 'function'
+                        ? social.resolveModerationAppeal(appealId, decision, note)
+                        : null;
+                    if (!resolvedAppeal) {
+                        res.writeHead(404, jsonHeaders);
+                        res.end(JSON.stringify({ error: 'Appeal not found.' }));
+                        return;
+                    }
+                    if (typeof social.flush === 'function') await social.flush();
+                    res.writeHead(200, jsonHeaders);
+                    res.end(JSON.stringify({ ok: true, action, appeal: resolvedAppeal }));
+                    return;
+                }
+
+                if (action === 'send_warning') {
+                    const targetWallet = String(body.wallet || '').trim();
+                    if (!ethers.isAddress(targetWallet)) {
+                        res.writeHead(400, jsonHeaders);
+                        res.end(JSON.stringify({ error: 'Valid target wallet is required for send_warning.' }));
+                        return;
+                    }
+                    const warningMsg = note || 'Please follow LitChess Community & Fair-Play Guidelines (no chat abuse, stalling, or external assistance). Further violations may lead to account restriction.';
+                    const prevProf = social.getFairPlayProfile(targetWallet);
+                    const prevStatus = prevProf ? prevProf.status : 'clean';
+                    if (prevStatus === 'clean') {
+                        social.setWalletFairPlayStatus(targetWallet, 'watch', `Warning issued: ${warningMsg.slice(0, 180)}`);
+                    }
+
+                    let reporterToNotify = null;
+                    if (body.reportId && typeof social.resolveAbuseReport === 'function') {
+                        const rRes = social.resolveAbuseReport(body.reportId, 'actioned', `Warning issued: ${warningMsg.slice(0, 180)}`);
+                        if (rRes && rRes.reporter) reporterToNotify = rRes.reporter;
+                    }
+                    if (body.matchId) {
+                        const flagReporters = typeof social.getOpenFlagReportersForMatch === 'function'
+                            ? social.getOpenFlagReportersForMatch(body.matchId)
+                            : [];
+                        if (flagReporters.length > 0 && !reporterToNotify) reporterToNotify = flagReporters[0];
+                        social.resolveFairPlayFlag(body.matchId, 'resolved_violation');
+                    }
+
+                    if (typeof social.pushModerationNotice === 'function') {
+                        social.pushModerationNotice(targetWallet, {
+                            category: 'warning',
+                            severity: 'warn',
+                            title: '⚠️ Official LitChess Moderation Warning',
+                            body: warningMsg,
+                            canAppeal: false
+                        });
+                        if (reporterToNotify && notifyReporterOnDismiss) {
+                            social.pushModerationNotice(reporterToNotify, {
+                                category: 'reporter_update',
+                                severity: 'info',
+                                title: '🛡️ Moderation Report Reviewed',
+                                body: 'Thank you for submitting a report. Our moderation team reviewed it and took appropriate action under LitChess guidelines.',
+                                canAppeal: false
+                            });
+                        }
+                    }
+                    if (typeof social.pushSyncToWallet === 'function') {
+                        social.pushSyncToWallet(targetWallet);
+                        if (reporterToNotify) social.pushSyncToWallet(reporterToNotify);
+                    }
+                    if (typeof social.flush === 'function') await social.flush();
+                    res.writeHead(200, jsonHeaders);
+                    res.end(JSON.stringify({ ok: true, action, wallet: targetWallet.toLowerCase() }));
+                    return;
+                }
 
                 if (action === 'set_wallet_status') {
+                    const prevProf = social.getFairPlayProfile(body.wallet);
+                    const prevStatus = prevProf ? prevProf.status : 'clean';
                     const updated = social.setWalletFairPlayStatus(body.wallet, body.status, note);
                     if (!updated) {
                         res.writeHead(400, jsonHeaders);
                         res.end(JSON.stringify({ error: 'Invalid wallet or status (clean|watch|flagged|banned).' }));
                         return;
                     }
+                    notifyUserStatusTransition(updated.wallet, prevStatus, updated.status, note);
                     if (typeof social.flush === 'function') await social.flush();
                     res.writeHead(200, jsonHeaders);
                     res.end(JSON.stringify({ ok: true, profile: updated }));
@@ -1399,12 +1519,37 @@ const httpServer = http.createServer(async (req, res) => {
                         const targetWallet = resolvedReport.target || body.wallet;
                         const nextStatus = ['watch', 'flagged', 'banned'].includes(body.status) ? body.status : 'banned';
                         if (targetWallet) {
+                            const prevProf = social.getFairPlayProfile(targetWallet);
+                            const prevStatus = prevProf ? prevProf.status : 'clean';
                             updatedProfile = social.setWalletFairPlayStatus(
                                 targetWallet,
                                 nextStatus,
                                 note || `Actioned abuse report: ${String(resolvedReport.reason || '').slice(0, 140)}`
                             );
+                            // Notify reported player (never exposing reporter identity)
+                            notifyUserStatusTransition(targetWallet, prevStatus, nextStatus, note || 'Community & conduct policy violation');
+
+                            // Notify reporter anonymously when action is taken (Lichess / Chess.com pattern)
+                            if (resolvedReport.reporter && typeof social.pushModerationNotice === 'function') {
+                                social.pushModerationNotice(resolvedReport.reporter, {
+                                    category: 'reporter_update',
+                                    severity: 'success',
+                                    title: '🛡️ Moderation Update: Action Taken',
+                                    body: nextStatus === 'banned'
+                                        ? 'Action was taken and a player you reported has been restricted from LitChess. Thank you for helping keep the community safe and fair.'
+                                        : 'Your moderation report was reviewed and the reported account has been placed under moderation review. Thank you for helping keep LitChess safe.',
+                                    canAppeal: false
+                                });
+                            }
                         }
+                    } else if (notifyReporterOnDismiss && resolvedReport.reporter && typeof social.pushModerationNotice === 'function') {
+                        social.pushModerationNotice(resolvedReport.reporter, {
+                            category: 'reporter_update',
+                            severity: 'info',
+                            title: '🛡️ Moderation Report Reviewed',
+                            body: 'Our moderation team has reviewed your recent report. While we cannot share specific account details, we appreciate you helping keep LitChess fair.',
+                            canAppeal: false
+                        });
                     }
                     if (typeof social.flush === 'function') await social.flush();
                     res.writeHead(200, jsonHeaders);
@@ -1431,10 +1576,46 @@ const httpServer = http.createServer(async (req, res) => {
 
                 if (!hold) {
                     if (matchId && (action === 'dismiss_flag' || action === 'confirm_violation')) {
+                        const reporters = typeof social.getOpenFlagReportersForMatch === 'function'
+                            ? social.getOpenFlagReportersForMatch(matchId)
+                            : [];
                         social.resolveFairPlayFlag(matchId, action === 'dismiss_flag' ? 'resolved_clean' : 'resolved_violation');
+
                         if (action === 'confirm_violation' && body.wallet) {
-                            social.setWalletFairPlayStatus(body.wallet, body.status || 'banned', note || 'Confirmed fair-play violation');
+                            const nextStatus = ['watch', 'flagged', 'banned'].includes(body.status) ? body.status : 'banned';
+                            const prevProf = social.getFairPlayProfile(body.wallet);
+                            const prevStatus = prevProf ? prevProf.status : 'clean';
+                            social.setWalletFairPlayStatus(body.wallet, nextStatus, note || 'Confirmed fair-play violation');
+                            notifyUserStatusTransition(body.wallet, prevStatus, nextStatus, note || 'Confirmed Fair-Play violation');
+
+                            if (typeof social.pushModerationNotice === 'function') {
+                                for (const repW of reporters) {
+                                    if (repW === String(body.wallet).toLowerCase()) continue;
+                                    social.pushModerationNotice(repW, {
+                                        category: 'reporter_update',
+                                        severity: 'success',
+                                        title: '🛡️ Fair-Play Update: Action Taken',
+                                        body: nextStatus === 'banned'
+                                            ? 'Someone you flagged for Fair-Play review has been banned from LitChess. Thank you for protecting fair play!'
+                                            : 'A match you flagged has been reviewed and the account has been placed under Fair-Play review. Thank you!',
+                                        matchId,
+                                        canAppeal: false
+                                    });
+                                }
+                            }
+                        } else if (action === 'dismiss_flag' && notifyReporterOnDismiss && typeof social.pushModerationNotice === 'function') {
+                            for (const repW of reporters) {
+                                social.pushModerationNotice(repW, {
+                                    category: 'reporter_update',
+                                    severity: 'info',
+                                    title: '🛡️ Fair-Play Flag Reviewed',
+                                    body: 'Our Fair-Play team reviewed the match you flagged and found insufficient evidence of external assistance at this time. Thank you for reporting.',
+                                    matchId,
+                                    canAppeal: false
+                                });
+                            }
                         }
+
                         if (typeof social.flush === 'function') await social.flush();
                         res.writeHead(200, jsonHeaders);
                         res.end(JSON.stringify({ ok: true, matchId, action }));
@@ -1452,24 +1633,79 @@ const httpServer = http.createServer(async (req, res) => {
                 if (action === 'approve_payout') {
                     social.resolveFairPlayFlag(hold.matchId, 'resolved_clean');
                     social.markFairPlayHoldResolved(hold.matchId, 'approve_payout', note);
+                    if (typeof social.pushModerationNotice === 'function') {
+                        if (hold.winnerWallet && hold.winnerWallet !== ethers.ZeroAddress) {
+                            social.pushModerationNotice(hold.winnerWallet, {
+                                category: 'payout_ruling',
+                                severity: 'success',
+                                title: '✅ Fair-Play Review Cleared — Payout Released',
+                                body: `Your held ${hold.wagerEth || 0} zkLTC match passed Fair-Play review. Your escrowed winnings have been released on-chain.`,
+                                matchId: hold.matchId
+                            });
+                        }
+                        if (hold.cleanOpponentWallet && hold.cleanOpponentWallet !== ethers.ZeroAddress) {
+                            social.pushModerationNotice(hold.cleanOpponentWallet, {
+                                category: 'payout_ruling',
+                                severity: 'info',
+                                title: '🛡️ Fair-Play Hold Concluded',
+                                body: `A held ${hold.wagerEth || 0} zkLTC match completed Fair-Play review and was cleared with no violation found. Escrow has been settled.`,
+                                matchId: hold.matchId
+                            });
+                        }
+                    }
                     if (typeof social.flush === 'function') await social.flush();
                     relayer.enqueueResolve(hold.matchId, hold.winnerWallet, resolvedRoom, hold.winnerColor, hold.reason);
                     broadcastToRoom(hold.matchId, { type: 'FAIRPLAY_HOLD_RESOLVED', resolution: 'approved', matchId: hold.matchId });
                 } else if (action === 'refund_both') {
                     social.resolveFairPlayFlag(hold.matchId, 'resolved_violation');
                     if (body.banSuspect && hold.winnerWallet) {
+                        const prevProf = social.getFairPlayProfile(hold.winnerWallet);
+                        const prevStatus = prevProf ? prevProf.status : 'clean';
                         social.setWalletFairPlayStatus(hold.winnerWallet, 'banned', note || 'Fair-play hold refunded');
+                        notifyUserStatusTransition(hold.winnerWallet, prevStatus, 'banned', note || 'Fair-Play violation detected during payout audit');
                     }
                     social.markFairPlayHoldResolved(hold.matchId, 'refund_both', note);
+                    if (typeof social.pushModerationNotice === 'function') {
+                        if (hold.cleanOpponentWallet && hold.cleanOpponentWallet !== ethers.ZeroAddress) {
+                            social.pushModerationNotice(hold.cleanOpponentWallet, {
+                                category: 'payout_ruling',
+                                severity: 'success',
+                                title: '↩️ Fair-Play Ruling — Full Stake Refunded',
+                                body: `Your held ${hold.wagerEth || 0} zkLTC match was aborted after Fair-Play review. Your full stake has been refunded on-chain.`,
+                                matchId: hold.matchId
+                            });
+                        }
+                        if (!body.banSuspect && hold.winnerWallet && hold.winnerWallet !== ethers.ZeroAddress) {
+                            social.pushModerationNotice(hold.winnerWallet, {
+                                category: 'payout_ruling',
+                                severity: 'info',
+                                title: '↩️ Fair-Play Ruling — Match Aborted & Refunded',
+                                body: `Your held ${hold.wagerEth || 0} zkLTC match was aborted following Fair-Play review. Both players' stakes were refunded on-chain.`,
+                                matchId: hold.matchId
+                            });
+                        }
+                    }
                     if (typeof social.flush === 'function') await social.flush();
                     relayer.enqueueAbort(hold.matchId, resolvedRoom);
                     broadcastToRoom(hold.matchId, { type: 'FAIRPLAY_HOLD_RESOLVED', resolution: 'refunded', matchId: hold.matchId });
                 } else if (action === 'award_opponent') {
                     social.resolveFairPlayFlag(hold.matchId, 'resolved_violation');
                     if (hold.winnerWallet) {
+                        const prevProf = social.getFairPlayProfile(hold.winnerWallet);
+                        const prevStatus = prevProf ? prevProf.status : 'clean';
                         social.setWalletFairPlayStatus(hold.winnerWallet, 'banned', note || 'Fair-play violation forfeiture');
+                        notifyUserStatusTransition(hold.winnerWallet, prevStatus, 'banned', note || 'Fair-Play violation confirmed — match forfeited');
                     }
                     social.markFairPlayHoldResolved(hold.matchId, 'award_opponent', note);
+                    if (typeof social.pushModerationNotice === 'function' && hold.cleanOpponentWallet && hold.cleanOpponentWallet !== ethers.ZeroAddress) {
+                        social.pushModerationNotice(hold.cleanOpponentWallet, {
+                            category: 'payout_ruling',
+                            severity: 'success',
+                            title: '⚖️ Fair-Play Ruling — Escrowed Pot Awarded to You',
+                            body: `Our Fair-Play audit confirmed a violation in your held ${hold.wagerEth || 0} zkLTC match. The offending wallet was banned and the full staked pot has been awarded to you on-chain.`,
+                            matchId: hold.matchId
+                        });
+                    }
                     if (typeof social.flush === 'function') await social.flush();
                     const oppColor = hold.winnerColor === 'w' ? 'b' : 'w';
                     relayer.enqueueResolve(hold.matchId, hold.cleanOpponentWallet, resolvedRoom, oppColor, 'fairplay_forfeit');
@@ -1477,7 +1713,7 @@ const httpServer = http.createServer(async (req, res) => {
                 } else {
                     pendingFairPlayHolds.set(hold.matchId, hold);
                     res.writeHead(400, jsonHeaders);
-                    res.end(JSON.stringify({ error: 'Unknown action. Use approve_payout | refund_both | award_opponent | set_wallet_status.' }));
+                    res.end(JSON.stringify({ error: 'Unknown action. Use approve_payout | refund_both | award_opponent | set_wallet_status | send_warning | resolve_appeal.' }));
                     return;
                 }
 

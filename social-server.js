@@ -44,7 +44,9 @@ function createEmptyDb() {
         fairPlayProfiles: {},
         fairPlayAudits: [],
         fairPlayFlags: [],
-        fairPlayHolds: []
+        fairPlayHolds: [],
+        moderationNotices: [],
+        appeals: []
     };
 }
 
@@ -120,7 +122,9 @@ function createSocialServer(deps) {
                 fairPlayProfiles: (parsed && parsed.fairPlayProfiles && typeof parsed.fairPlayProfiles === 'object') ? parsed.fairPlayProfiles : {},
                 fairPlayAudits: Array.isArray(parsed?.fairPlayAudits) ? parsed.fairPlayAudits : [],
                 fairPlayFlags: Array.isArray(parsed?.fairPlayFlags) ? parsed.fairPlayFlags : [],
-                fairPlayHolds: Array.isArray(parsed?.fairPlayHolds) ? parsed.fairPlayHolds : []
+                fairPlayHolds: Array.isArray(parsed?.fairPlayHolds) ? parsed.fairPlayHolds : [],
+                moderationNotices: Array.isArray(parsed?.moderationNotices) ? parsed.moderationNotices : [],
+                appeals: Array.isArray(parsed?.appeals) ? parsed.appeals : []
             };
             for (const [w, u] of Object.entries(db.users)) {
                 if (u && u.username && !String(u.username).includes('...')) {
@@ -529,6 +533,7 @@ function createSocialServer(deps) {
         }
 
         const myClub = u.clubId && db.clubs[u.clubId] ? buildClubSummary(db.clubs[u.clubId], true) : null;
+        const modInbox = getModerationInboxForWallet(w);
 
         return {
             type: 'FRIENDS_SYNC',
@@ -552,7 +557,11 @@ function createSocialServer(deps) {
             incomingChallenges,
             pendingClaims: getPendingClaimsForWallet(w),
             myClub,
-            activityFeed: getFilteredActivityFeed(w)
+            activityFeed: getFilteredActivityFeed(w),
+            moderationNotices: modInbox.notices,
+            unreadModerationTotal: modInbox.unreadCount,
+            fairPlayStatus: modInbox.fairPlayStatus,
+            myActiveAppeal: modInbox.activeAppeal
         };
     }
 
@@ -1228,6 +1237,217 @@ function createSocialServer(deps) {
         return enrichAbuseReportForAdmin(rec);
     }
 
+    // =========================================================================
+    // 6C. MODERATION NOTICES (REPORTER & REPORTED UPDATES) & APPEALS ENGINE
+    // =========================================================================
+    function getUnreadModerationCount(wallet) {
+        const w = normalizeWallet(wallet);
+        if (!w) return 0;
+        let count = 0;
+        for (const n of db.moderationNotices) {
+            if (n && n.wallet === w && !n.readAt) count++;
+        }
+        return count;
+    }
+
+    function pushModerationNotice(wallet, opts = {}) {
+        const w = normalizeWallet(wallet);
+        if (!w) return null;
+        const notice = {
+            id: crypto.randomBytes(8).toString('hex'),
+            wallet: w,
+            category: String(opts.category || 'info').slice(0, 32), // reporter_update | warning | restriction | restored | payout_ruling | appeal_update
+            severity: ['info', 'warn', 'danger', 'success'].includes(opts.severity) ? opts.severity : 'info',
+            title: String(opts.title || 'LitChess Moderation Update').trim().slice(0, 110),
+            body: String(opts.body || '').trim().slice(0, 420),
+            matchId: opts.matchId ? String(opts.matchId) : null,
+            canAppeal: Boolean(opts.canAppeal),
+            readAt: null,
+            createdAt: Date.now()
+        };
+        if (!notice.body) return null;
+
+        db.moderationNotices.unshift(notice);
+        if (db.moderationNotices.length > 1200) db.moderationNotices.length = 1200;
+        saveDb();
+
+        const p = getFairPlayProfile(w);
+        sendToWallet(w, {
+            type: 'MODERATION_NOTICE',
+            notice,
+            unreadModerationTotal: getUnreadModerationCount(w),
+            fairPlayStatus: p ? p.status : 'clean'
+        });
+        return notice;
+    }
+
+    function getModerationInboxForWallet(wallet) {
+        const w = normalizeWallet(wallet);
+        if (!w) {
+            return { notices: [], unreadCount: 0, fairPlayStatus: 'clean', activeAppeal: null };
+        }
+        const notices = db.moderationNotices
+            .filter(n => n && n.wallet === w)
+            .slice(0, 30);
+        const unreadCount = notices.filter(n => !n.readAt).length;
+        const p = getFairPlayProfile(w);
+        const fairPlayStatus = p ? p.status : 'clean';
+
+        const walletAppeals = db.appeals
+            .filter(a => a && a.wallet === w)
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        const latestAppeal = walletAppeals[0] || null;
+        const activeAppeal = latestAppeal && (
+            latestAppeal.status === 'open' ||
+            (latestAppeal.resolvedAt && (Date.now() - latestAppeal.resolvedAt) < 14 * 24 * 60 * 60 * 1000)
+        ) ? latestAppeal : null;
+
+        return { notices, unreadCount, fairPlayStatus, activeAppeal };
+    }
+
+    function markModerationNoticesRead(wallet, noticeId = null) {
+        const w = normalizeWallet(wallet);
+        if (!w) return 0;
+        const now = Date.now();
+        let updated = 0;
+        for (const n of db.moderationNotices) {
+            if (!n || n.wallet !== w || n.readAt) continue;
+            if (!noticeId || String(n.id) === String(noticeId)) {
+                n.readAt = now;
+                updated++;
+            }
+        }
+        if (updated > 0) saveDb();
+        return getUnreadModerationCount(w);
+    }
+
+    function getOpenFlagReportersForMatch(matchId) {
+        const cleanId = String(matchId || '').toLowerCase();
+        if (!cleanId) return [];
+        const set = new Set();
+        for (const f of db.fairPlayFlags) {
+            if (f && f.matchId === cleanId && f.status === 'open' && f.reporter && f.reporter !== 'anonymous') {
+                const w = normalizeWallet(f.reporter);
+                if (w) set.add(w);
+            }
+        }
+        return [...set];
+    }
+
+    function getOpenAbuseReportersForTarget(targetWallet) {
+        const tw = normalizeWallet(targetWallet);
+        if (!tw) return [];
+        const set = new Set();
+        for (const r of db.reports) {
+            if (r && r.target === tw && (!r.status || r.status === 'open') && r.reporter) {
+                const w = normalizeWallet(r.reporter);
+                if (w && w !== tw) set.add(w);
+            }
+        }
+        return [...set];
+    }
+
+    function enrichAppealForAdmin(a) {
+        if (!a) return null;
+        const p = a.wallet ? getFairPlayProfile(a.wallet) : null;
+        const reportCount = a.wallet ? db.reports.filter(r => r && r.target === a.wallet).length : 0;
+        return {
+            ...a,
+            username: a.wallet ? getDisplayName(a.wallet) : 'Unknown',
+            currentStatus: p ? p.status : 'clean',
+            rollingRiskScore: p ? (p.rollingRiskScore || 0) : 0,
+            gamesAudited: p ? (p.gamesAudited || 0) : 0,
+            avgAccuracy: p ? (p.avgAccuracy || 0) : 0,
+            adminNote: p ? (p.adminNote || '') : '',
+            ratings: a.wallet ? getRatingsObject(a.wallet) : null,
+            reportCount
+        };
+    }
+
+    function submitModerationAppeal(wallet, rawMessage) {
+        const w = normalizeWallet(wallet);
+        if (!w) return { ok: false, error: 'Invalid wallet address.' };
+        const p = getFairPlayProfile(w);
+        if (!p || (p.status !== 'banned' && p.status !== 'flagged')) {
+            return { ok: false, error: 'Appeals are only available for restricted or under-review accounts.' };
+        }
+        const message = String(rawMessage || '').trim().slice(0, 500);
+        if (message.length < 12) {
+            return { ok: false, error: 'Please explain your appeal in at least 12 characters.' };
+        }
+
+        const existingOpen = db.appeals.find(a => a && a.wallet === w && a.status === 'open');
+        if (existingOpen) {
+            return { ok: false, error: 'You already have an open appeal under review.' };
+        }
+
+        const recentDenied = db.appeals.find(a =>
+            a &&
+            a.wallet === w &&
+            a.status === 'denied' &&
+            a.resolvedAt &&
+            (Date.now() - a.resolvedAt) < 24 * 60 * 60 * 1000
+        );
+        if (recentDenied) {
+            return { ok: false, error: 'Please wait 24 hours after a denied appeal before submitting another.' };
+        }
+
+        const appeal = {
+            id: crypto.randomBytes(8).toString('hex'),
+            wallet: w,
+            statusAtSubmission: p.status,
+            message,
+            status: 'open', // 'open' | 'approved' | 'denied'
+            adminResponse: '',
+            createdAt: Date.now(),
+            resolvedAt: null
+        };
+        db.appeals.unshift(appeal);
+        if (db.appeals.length > 400) db.appeals.length = 400;
+        saveDb();
+        return { ok: true, appeal };
+    }
+
+    function resolveModerationAppeal(appealId, decision, adminResponse = '') {
+        const cleanId = String(appealId || '').trim();
+        if (!cleanId) return null;
+        if (decision !== 'approved' && decision !== 'denied') return null;
+        const rec = db.appeals.find(a => a && String(a.id) === cleanId);
+        if (!rec) return null;
+
+        const cleanResp = String(adminResponse || '').trim().slice(0, 260);
+        rec.status = decision;
+        rec.adminResponse = cleanResp;
+        rec.resolvedAt = Date.now();
+
+        if (decision === 'approved') {
+            setWalletFairPlayStatus(rec.wallet, 'clean', cleanResp || 'Appeal approved by admin');
+            pushModerationNotice(rec.wallet, {
+                category: 'appeal_update',
+                severity: 'success',
+                title: '✅ Appeal Approved — Account Restored',
+                body: cleanResp
+                    ? `Your appeal was approved and your LitChess account has been restored to clean standing. Note: ${cleanResp}`
+                    : 'Your appeal was approved and your LitChess account has been restored to clean standing.',
+                canAppeal: false
+            });
+        } else {
+            pushModerationNotice(rec.wallet, {
+                category: 'appeal_update',
+                severity: 'warn',
+                title: '❌ Appeal Reviewed — Restriction Upheld',
+                body: cleanResp
+                    ? `Our moderation team reviewed your appeal and upheld the current account status. Note: ${cleanResp}`
+                    : 'Our moderation team reviewed your appeal and upheld the current account restriction based on match telemetry or moderation records.',
+                canAppeal: false
+            });
+        }
+
+        saveDb();
+        pushSyncToWallet(rec.wallet);
+        return enrichAppealForAdmin(rec);
+    }
+
     function lookupFairPlayWallet(rawQuery) {
         const q = String(rawQuery || '').trim().toLowerCase();
         if (!q) return null;
@@ -1297,11 +1517,18 @@ function createSocialServer(deps) {
             .slice(0, 15)
             .map(enrichAbuseReportForAdmin);
 
+        const appeals = db.appeals
+            .filter(a => a && a.wallet === targetWallet)
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+            .slice(0, 10)
+            .map(enrichAppealForAdmin);
+
         return {
             profile: profileObj,
             audits,
             flags,
-            abuseReports
+            abuseReports,
+            appeals
         };
     }
 
@@ -1362,12 +1589,26 @@ function createSocialServer(deps) {
             .slice(0, 30)
             .map(enrichAbuseReportForAdmin);
 
+        const openAppeals = db.appeals
+            .filter(a => a && a.status === 'open')
+            .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+            .slice(0, 60)
+            .map(enrichAppealForAdmin);
+
+        const resolvedAppeals = db.appeals
+            .filter(a => a && a.status !== 'open')
+            .sort((a, b) => (b.resolvedAt || b.createdAt || 0) - (a.resolvedAt || a.createdAt || 0))
+            .slice(0, 30)
+            .map(enrichAppealForAdmin);
+
         const pendingCount = db.fairPlayHolds.filter(h => h && h.status === 'pending').length;
 
         return {
             openFlags,
             openAbuseReports,
             resolvedAbuseReports,
+            openAppeals,
+            resolvedAppeals,
             flaggedProfiles,
             recentHighRiskAudits,
             recentAudits,
@@ -1376,6 +1617,7 @@ function createSocialServer(deps) {
                 pendingHoldsCount: pendingCount,
                 openFlagsCount: openFlags.length,
                 openAbuseReportsCount: openAbuseReports.length,
+                openAppealsCount: openAppeals.length,
                 bannedCount: allProfiles.filter(p => p.status === 'banned').length,
                 flaggedCount: allProfiles.filter(p => p.status === 'flagged').length,
                 watchCount: allProfiles.filter(p => p.status === 'watch').length,
@@ -1720,7 +1962,9 @@ function createSocialServer(deps) {
             'CLUB_LEAVE',
             'CLUB_CHAT_SEND',
             'CLAIM_REGISTER',
-            'CLAIM_REMOVE'
+            'CLAIM_REMOVE',
+            'MODERATION_MARK_READ',
+            'MODERATION_APPEAL_SUBMIT'
         ]);
 
         if (!AUTH_ONLY_TYPES.has(type)) {
@@ -1759,6 +2003,28 @@ function createSocialServer(deps) {
             if (matchId && removePendingClaim(me, matchId)) {
                 pushSyncToWallet(me);
             }
+            return true;
+        }
+
+        if (type === 'MODERATION_MARK_READ') {
+            const unreadCount = markModerationNoticesRead(me, message.noticeId || null);
+            sendSafe(ws, {
+                type: 'MODERATION_READ_SYNC',
+                unreadModerationTotal: unreadCount,
+                noticeId: message.noticeId || null
+            });
+            return true;
+        }
+
+        if (type === 'MODERATION_APPEAL_SUBMIT') {
+            const resAppeal = submitModerationAppeal(me, message.message || '');
+            if (!resAppeal.ok) {
+                sendSafe(ws, { type: 'SOCIAL_ERROR', reason: resAppeal.error });
+                return true;
+            }
+            sendSafe(ws, { type: 'MODERATION_APPEAL_ACK', appeal: resAppeal.appeal });
+            sendSafe(ws, { type: 'SOCIAL_INFO', message: '📩 Appeal submitted to LitChess Moderation. You will receive an inbox update once reviewed.' });
+            pushSyncToWallet(me);
             return true;
         }
 
@@ -2511,7 +2777,12 @@ function createSocialServer(deps) {
         getFairPlayHold,
         markFairPlayHoldResolved,
         lookupFairPlayWallet,
-        resolveAbuseReport
+        resolveAbuseReport,
+        pushModerationNotice,
+        getOpenFlagReportersForMatch,
+        getOpenAbuseReportersForTarget,
+        resolveModerationAppeal,
+        pushSyncToWallet
     };
 }
 
