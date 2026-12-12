@@ -211,7 +211,101 @@ function withTimeout(promise, ms, label = 'RPC call') {
     return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
 }
 
-function verifyDelegatedOrDirectSignature({ wallet, expectedActionMsg, signature, delegateAddress, delegateSignature, delegateExpiresAt }) {
+function parseAndValidateSiweDelegateMessage(rawMessage, expectedWallet, expectedDelegate, expectedHost = '') {
+    if (typeof rawMessage !== 'string' || rawMessage.length < 80 || rawMessage.length > 1600) return null;
+    if (rawMessage.includes('\r')) return null;
+
+    const lines = rawMessage.split('\n');
+    if (lines.length < 11) return null;
+
+    const domainMatch = /^([a-zA-Z0-9.-]+(?::\d{1,5})?) wants you to sign in with your Ethereum account:$/.exec(lines[0]);
+    if (!domainMatch) return null;
+    const domain = domainMatch[1].toLowerCase();
+
+    // Domain binding check against WS request Host and configured ALLOWED_ORIGINS
+    const allowedHosts = new Set();
+    if (expectedHost) allowedHosts.add(String(expectedHost).trim().toLowerCase());
+    if (typeof allowedOriginsSet !== 'undefined') {
+        for (const orig of allowedOriginsSet) {
+            try { allowedHosts.add(new URL(orig).host.toLowerCase()); } catch (_) {}
+        }
+    }
+    if (allowedHosts.size > 0 && !allowedHosts.has(domain)) {
+        return null;
+    }
+
+    const msgAddr = lines[1].trim();
+    if (!ethers.isAddress(msgAddr) || msgAddr.toLowerCase() !== expectedWallet) return null;
+    if (lines[2] !== '') return null;
+
+    const uriIdx = lines.findIndex((l, idx) => idx >= 3 && l.startsWith('URI: '));
+    if (uriIdx === -1) return null;
+
+    const fields = {};
+    const resources = [];
+    let inResources = false;
+    for (let i = uriIdx; i < lines.length; i++) {
+        const line = lines[i];
+        if (inResources) {
+            if (line.startsWith('- ')) {
+                resources.push(line.slice(2).trim());
+                continue;
+            }
+            return null;
+        }
+        if (line === 'Resources:') {
+            inResources = true;
+            continue;
+        }
+        const sep = line.indexOf(': ');
+        if (sep === -1) return null;
+        const k = line.slice(0, sep);
+        const v = line.slice(sep + 2).trim();
+        fields[k] = v;
+    }
+
+    try {
+        const parsedUri = new URL(fields['URI'] || '');
+        if ((parsedUri.protocol !== 'https:' && parsedUri.protocol !== 'http:') || parsedUri.host.toLowerCase() !== domain) {
+            return null;
+        }
+    } catch (_) {
+        return null;
+    }
+
+    if (fields['Version'] !== '1') return null;
+    if (Number(fields['Chain ID']) !== Number(activeChainId)) return null;
+    if (!/^[A-Za-z0-9]{8,64}$/.test(fields['Nonce'] || '')) return null;
+
+    const issuedAtMs = Date.parse(fields['Issued At'] || '');
+    const expMs = Date.parse(fields['Expiration Time'] || '');
+    const now = Date.now();
+    if (!Number.isFinite(issuedAtMs) || !Number.isFinite(expMs)) return null;
+    if (issuedAtMs > now + 5 * 60 * 1000) return null;
+    if (now > expMs || expMs <= issuedAtMs) return null;
+    if ((expMs - issuedAtMs) > 25 * 60 * 60 * 1000) return null;
+
+    const expectedPrefix = 'urn:litchess:delegate:';
+    const hasMatchingDelegate = resources.some((res) => {
+        if (!res.toLowerCase().startsWith(expectedPrefix)) return false;
+        const addrPart = res.slice(expectedPrefix.length).trim();
+        return ethers.isAddress(addrPart) && addrPart.toLowerCase() === expectedDelegate;
+    });
+    if (!hasMatchingDelegate) return null;
+
+    return { domain, issuedAtMs, expMs };
+}
+
+function verifyDelegatedOrDirectSignature({
+    wallet,
+    expectedActionMsg,
+    signature,
+    delegateAddress,
+    delegateSignature,
+    delegateExpiresAt,
+    delegateMessage,
+    expectedHost
+}) {
     const cleanWallet = String(wallet || '').toLowerCase();
     if (!ethers.isAddress(cleanWallet) || !signature) return null;
 
@@ -219,18 +313,28 @@ function verifyDelegatedOrDirectSignature({ wallet, expectedActionMsg, signature
         const cleanDelegate = String(delegateAddress).toLowerCase();
         if (!ethers.isAddress(cleanDelegate)) return null;
 
-        let expectedDelegateMsg;
-        if (delegateExpiresAt !== undefined && delegateExpiresAt !== null && delegateExpiresAt !== '') {
+        let signedDelegatePayload = null;
+        if (delegateMessage && typeof delegateMessage === 'string') {
+            const siweValid = parseAndValidateSiweDelegateMessage(
+                delegateMessage,
+                cleanWallet,
+                cleanDelegate,
+                expectedHost || ''
+            );
+            if (!siweValid) return null;
+            signedDelegatePayload = delegateMessage;
+        } else if (delegateExpiresAt !== undefined && delegateExpiresAt !== null && delegateExpiresAt !== '') {
+            // Legacy fallback for already-active tabs during rollout
             const expMs = Number(delegateExpiresAt);
             if (!Number.isFinite(expMs) || Date.now() > expMs) {
                 return null;
             }
-            expectedDelegateMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}_${expMs}`;
+            signedDelegatePayload = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}_${expMs}`;
         } else {
-            expectedDelegateMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}`;
+            signedDelegatePayload = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}`;
         }
 
-        const delegateSigner = ethers.verifyMessage(expectedDelegateMsg, delegateSignature).toLowerCase();
+        const delegateSigner = ethers.verifyMessage(signedDelegatePayload, delegateSignature).toLowerCase();
         const actionSigner = ethers.verifyMessage(expectedActionMsg, signature).toLowerCase();
         if (delegateSigner === cleanWallet && actionSigner === cleanDelegate) {
             return cleanWallet;
@@ -3776,6 +3880,7 @@ server.on('connection', (ws, req) => {
 
     ws.sessionId = crypto.randomBytes(16).toString('hex');
     ws._rateLimitKey = ws.sessionId;
+    ws._requestHost = String(req.headers.host || '').trim().toLowerCase();
     ws.isAlive = true;
     ws.rttMs = DEFAULT_LAG_COMP_MS * 2;
     ws._pingSentAt = Date.now();
@@ -5027,7 +5132,9 @@ server.on('connection', (ws, req) => {
                         signature: message.signature,
                         delegateAddress: message.delegateAddress,
                         delegateSignature: message.delegateSignature,
-                        delegateExpiresAt: message.delegateExpiresAt
+                        delegateExpiresAt: message.delegateExpiresAt,
+                        delegateMessage: message.delegateMessage,
+                        expectedHost: ws._requestHost || ''
                     });
 
                     if (recovered !== cleanWallet) {

@@ -1729,7 +1729,9 @@ function createSocialServer(deps) {
                         signature: message.signature,
                         delegateAddress: message.delegateAddress,
                         delegateSignature: message.delegateSignature,
-                        delegateExpiresAt: message.delegateExpiresAt
+                        delegateExpiresAt: message.delegateExpiresAt,
+                        delegateMessage: message.delegateMessage,
+                        expectedHost: ws._requestHost || ''
                     });
                 } else {
                     const directSigner = ethers.verifyMessage(expectedAuthMsg, message.signature).toLowerCase();

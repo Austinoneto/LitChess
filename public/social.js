@@ -21,6 +21,8 @@
         authedWallet: null,
         isAuthing: false,
         authRetryTimer: null,
+        pendingAuthQueue: [],
+        authWaiters: [],
         me: null,
         friends: [],
         following: [],
@@ -285,7 +287,38 @@
         return null;
     }
 
-    function sendSocial(payload) {
+    const INTERACTIVE_AUTH_TYPES = new Set([
+        'FRIEND_REQUEST_SEND',
+        'FRIEND_REQUEST_RESPOND',
+        'FRIEND_REMOVE',
+        'FOLLOW_TOGGLE',
+        'USER_BLOCK',
+        'USER_UNBLOCK',
+        'USER_REPORT',
+        'PRIVACY_UPDATE',
+        'PLAYER_NOTE_SAVE',
+        'DIRECT_CHALLENGE_SEND',
+        'DIRECT_CHALLENGE_RESPOND',
+        'DIRECT_CHALLENGE_CANCEL',
+        'DM_SEND',
+        'DM_HISTORY',
+        'DM_MARK_READ',
+        'CLUB_CREATE',
+        'CLUB_JOIN',
+        'CLUB_LEAVE',
+        'CLUB_CHAT_SEND',
+        'MODERATION_MARK_READ',
+        'MODERATION_APPEAL_SUBMIT'
+    ]);
+
+    const PASSIVE_AUTH_TYPES = new Set([
+        'PRESENCE_SET',
+        'CLAIM_REGISTER',
+        'CLAIM_REMOVE',
+        'FRIENDS_SYNC_REQUEST'
+    ]);
+
+    function sendSocialRaw(payload) {
         const sock = getSocket();
         if (!sock) {
             if (typeof window.connectLobbyTelemetrySocket === 'function') {
@@ -301,6 +334,28 @@
         return true;
     }
 
+    function sendSocial(payload) {
+        if (!payload || !payload.type) return false;
+        const ctx = getBridge().getContext ? getBridge().getContext() : {};
+        const connectedWallet = ctx.wallet ? ctx.wallet.toLowerCase() : null;
+
+        if (!state.authedWallet) {
+            if (PASSIVE_AUTH_TYPES.has(payload.type)) {
+                return false;
+            }
+            if (INTERACTIVE_AUTH_TYPES.has(payload.type)) {
+                if (!connectedWallet) {
+                    notifyToast('Connect your Web3 wallet to use this social feature.', 'warn');
+                    return false;
+                }
+                state.pendingAuthQueue.push(payload);
+                ensureAuthenticated();
+                return false;
+            }
+        }
+        return sendSocialRaw(payload);
+    }
+
     function notifyToast(msg, type = 'info', ms = 4000) {
         if (typeof window.showToast === 'function') window.showToast(msg, type, ms);
     }
@@ -311,55 +366,92 @@
         }
     }
 
+    function resolveAuthWaiters(ok) {
+        const waiters = state.authWaiters.splice(0, state.authWaiters.length);
+        waiters.forEach(fn => {
+            try { fn(Boolean(ok)); } catch (_) {}
+        });
+        if (ok && state.pendingAuthQueue.length > 0) {
+            const queued = state.pendingAuthQueue.splice(0, state.pendingAuthQueue.length);
+            queued.forEach(p => sendSocialRaw(p));
+        } else if (!ok) {
+            state.pendingAuthQueue.length = 0;
+        }
+    }
+
     // =========================================================================
-    // 2. ZERO-POPUP EXPIRING SOCIAL AUTHENTICATION & PRESENCE
+    // 2. EIP-4361 (SIWE) SOCIAL AUTHENTICATION & PRESENCE (NO AUTO-POPUP)
     // =========================================================================
     function scheduleAuthRetry(delayMs = 700) {
         if (state.authRetryTimer) clearTimeout(state.authRetryTimer);
         state.authRetryTimer = setTimeout(() => {
             state.authRetryTimer = null;
-            attemptSocialAuth();
+            attemptSocialAuth(false);
         }, delayMs);
     }
 
-    async function attemptSocialAuth() {
-        if (state.isAuthing) return;
-        const ctx = getBridge().getContext ? getBridge().getContext() : {};
-        const wallet = ctx.wallet ? ctx.wallet.toLowerCase() : null;
-        if (!wallet) return;
-
-        const sock = getSocket();
-        if (!sock) {
-            if (typeof window.connectLobbyTelemetrySocket === 'function') {
+    async function waitForSocketAndNonce(timeoutMs = 3500) {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+            const sock = getSocket();
+            if (sock && state.nonce) return true;
+            if (!sock && typeof window.connectLobbyTelemetrySocket === 'function') {
                 window.connectLobbyTelemetrySocket();
             }
-            scheduleAuthRetry(800);
-            return;
+            await new Promise(r => setTimeout(r, 150));
+        }
+        return Boolean(getSocket() && state.nonce);
+    }
+
+    async function attemptSocialAuth(interactive = false) {
+        const ctx = getBridge().getContext ? getBridge().getContext() : {};
+        const wallet = ctx.wallet ? ctx.wallet.toLowerCase() : null;
+        if (!wallet) return false;
+        if (state.authedWallet === wallet) return true;
+        if (state.isAuthing) return false;
+
+        let delegateBundle = typeof window.getCachedDelegatedSession === 'function'
+            ? window.getCachedDelegatedSession(wallet)
+            : null;
+
+        // Passive auth MUST NEVER pop up the user's wallet — only authenticate silently if a
+        // valid cached EIP-4361 (SIWE) session already exists in sessionStorage.
+        if (!interactive && !delegateBundle) {
+            renderFriendsAndFollowing();
+            renderDmThreads();
+            renderHomePopover();
+            return false;
         }
 
-        if (state.authedWallet === wallet) return;
-
-        if (!state.nonce) {
-            scheduleAuthRetry(600);
-            return;
+        const sockReady = getSocket() && state.nonce;
+        if (!sockReady) {
+            if (!interactive) {
+                if (!getSocket() && typeof window.connectLobbyTelemetrySocket === 'function') {
+                    window.connectLobbyTelemetrySocket();
+                }
+                scheduleAuthRetry(700);
+                return false;
+            }
+            const ready = await waitForSocketAndNonce(3500);
+            if (!ready) {
+                notifyToast('Unable to reach LitChess server for sign-in. Please retry.', 'error');
+                return false;
+            }
         }
 
         state.isAuthing = true;
         const nonceToSign = state.nonce;
         try {
             const expectedMsg = `LITCHESS_SOCIAL_${wallet}_${nonceToSign}`;
-            let delegateBundle = typeof window.getCachedDelegatedSession === 'function'
-                ? window.getCachedDelegatedSession(wallet)
-                : null;
 
-            if (!delegateBundle && ctx.signer && typeof window.getOrCreateDelegatedSession === 'function') {
+            if (!delegateBundle && interactive && ctx.signer && typeof window.getOrCreateDelegatedSession === 'function') {
                 delegateBundle = await window.getOrCreateDelegatedSession(wallet, ctx.signer);
             }
 
             const activeSock = getSocket();
             if (!activeSock) {
-                scheduleAuthRetry(800);
-                return;
+                if (!interactive) scheduleAuthRetry(800);
+                return false;
             }
 
             if (delegateBundle && delegateBundle.delegateWallet) {
@@ -370,21 +462,54 @@
                     signature,
                     delegateAddress: delegateBundle.delegateAddress,
                     delegateSignature: delegateBundle.delegateSignature,
-                    delegateExpiresAt: delegateBundle.delegateExpiresAt
+                    delegateExpiresAt: delegateBundle.delegateExpiresAt,
+                    delegateMessage: delegateBundle.delegateMessage
                 }));
-            } else if (ctx.signer) {
-                const signature = await ctx.signer.signMessage(expectedMsg);
-                activeSock.send(JSON.stringify({
-                    type: 'AUTH_SOCIAL',
-                    wallet,
-                    signature
-                }));
+                return true;
             }
+            return false;
         } catch (err) {
-            console.warn('[SOCIAL] Auth skipped or cancelled:', err.message);
+            console.warn('[SOCIAL] SIWE sign-in skipped or cancelled:', err.message);
+            if (interactive) {
+                notifyToast('Sign-In With Ethereum cancelled.', 'warn');
+            }
+            resolveAuthWaiters(false);
+            return false;
         } finally {
             state.isAuthing = false;
         }
+    }
+
+    async function ensureAuthenticated() {
+        const ctx = getBridge().getContext ? getBridge().getContext() : {};
+        const wallet = ctx.wallet ? ctx.wallet.toLowerCase() : null;
+        if (!wallet) return false;
+        if (state.authedWallet === wallet) return true;
+
+        return new Promise((resolve) => {
+            let settled = false;
+            const done = (ok) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(Boolean(ok));
+            };
+            const timer = setTimeout(() => {
+                state.authWaiters = state.authWaiters.filter(fn => fn !== done);
+                done(state.authedWallet === wallet);
+            }, 35000);
+
+            state.authWaiters.push(done);
+
+            attemptSocialAuth(true).then((sent) => {
+                if (state.authedWallet === wallet) {
+                    done(true);
+                } else if (!sent && !state.isAuthing) {
+                    state.authWaiters = state.authWaiters.filter(fn => fn !== done);
+                    done(false);
+                }
+            });
+        });
     }
 
     function resetPresenceIdleTimer() {
@@ -530,6 +655,15 @@
 
         let html = '<div class="popover-title">Live Notifications</div>';
         let hasItems = false;
+
+        if (!state.authedWallet) {
+            hasItems = true;
+            html += `
+                <div class="social-empty-state" style="padding:8px 6px 10px 6px;">
+                    Wallet connected! Sign in once (EIP-4361, no gas) to sync Friends, DMs &amp; Moderation updates.
+                    <button type="button" class="btn-cta-launch" data-siwe-signin="1" style="margin-top:8px; padding:7px 12px; font-size:11.5px;">🔐 Sign In With Wallet</button>
+                </div>`;
+        }
 
         const claimItems = getVisibleClaimableItems();
         if (claimItems.length > 0) {
@@ -732,11 +866,16 @@
         }).join(''));
     }
 
-    function openModerationInbox() {
+    async function openModerationInbox() {
         $('#home-social-popover').addClass('hidden-element');
+        const ctx = getBridge().getContext ? getBridge().getContext() : {};
         if (!state.authedWallet) {
-            notifyToast('Connect your Web3 wallet to view your Moderation & Appeals Inbox.', 'warn');
-            return;
+            if (!ctx.wallet) {
+                notifyToast('Connect your Web3 wallet to view your Moderation & Appeals Inbox.', 'warn');
+                return;
+            }
+            const ok = await ensureAuthenticated();
+            if (!ok) return;
         }
         renderModerationInbox();
         $('#moderation-inbox-modal').removeClass('hidden-element');
@@ -750,8 +889,13 @@
         const onlineCount = state.friends.filter(f => f.presence && f.presence.status !== 'offline').length;
         $('#friends-online-count').text(`${onlineCount} / ${state.friends.length} online`);
 
+        const ctx = getBridge().getContext ? getBridge().getContext() : {};
         if (!state.authedWallet) {
-            fList.html('<div class="social-empty-state">Connect wallet to sync friends & live presence.</div>');
+            if (ctx.wallet) {
+                fList.html('<div class="social-empty-state">Wallet connected. Sign in (EIP-4361, no gas) to sync friends &amp; live presence.<br><button type="button" class="btn-cta-launch" data-siwe-signin="1" style="margin-top:8px; padding:7px 12px; font-size:11.5px;">🔐 Sign In With Wallet</button></div>');
+            } else {
+                fList.html('<div class="social-empty-state">Connect wallet to sync friends & live presence.</div>');
+            }
         } else if (state.friends.length === 0) {
             fList.html('<div class="social-empty-state">No friends yet. Use the search bar above to find players!</div>');
         } else {
@@ -868,8 +1012,13 @@
 
     function renderDmThreads() {
         const list = $('#dm-threads-list').empty();
+        const ctx = getBridge().getContext ? getBridge().getContext() : {};
         if (!state.authedWallet) {
-            list.html('<div class="social-empty-state">Connect wallet to access Direct Messages.</div>');
+            if (ctx.wallet) {
+                list.html('<div class="social-empty-state">Sign in (EIP-4361, no gas) to access Direct Messages.<br><button type="button" class="btn-cta-launch" data-siwe-signin="1" style="margin-top:8px; padding:7px 12px; font-size:11.5px;">🔐 Sign In With Wallet</button></div>');
+            } else {
+                list.html('<div class="social-empty-state">Connect wallet to access Direct Messages.</div>');
+            }
             return;
         }
         if (state.dmThreads.length === 0) {
@@ -929,10 +1078,15 @@
         updateNotificationBadges();
     }
 
-    function openDmConversation(partnerWallet, partnerName) {
+    async function openDmConversation(partnerWallet, partnerName) {
+        const ctx = getBridge().getContext ? getBridge().getContext() : {};
         if (!state.authedWallet) {
-            notifyToast('Connect your wallet to send Direct Messages.', 'warn');
-            return;
+            if (!ctx.wallet) {
+                notifyToast('Connect your wallet to send Direct Messages.', 'warn');
+                return;
+            }
+            const ok = await ensureAuthenticated();
+            if (!ok) return;
         }
         switchSocialTab('dms');
         const cleanPartner = partnerWallet.toLowerCase();
@@ -1305,10 +1459,15 @@
     // =========================================================================
     // 7. 1-CLICK DIRECT CHALLENGES (PRE-SIGNED — ZERO PRIVATE KEY TRANSMISSION)
     // =========================================================================
-    function openDirectChallengeModal(targetWallet, targetName) {
+    async function openDirectChallengeModal(targetWallet, targetName) {
+        const ctx = getBridge().getContext ? getBridge().getContext() : {};
         if (!state.authedWallet) {
-            notifyToast('Connect your wallet first to challenge players.', 'warn');
-            return;
+            if (!ctx.wallet) {
+                notifyToast('Connect your wallet first to challenge players.', 'warn');
+                return;
+            }
+            const ok = await ensureAuthenticated();
+            if (!ok) return;
         }
         state.dcTarget = { wallet: targetWallet.toLowerCase(), username: targetName || shortWallet(targetWallet) };
         $('#dc-target-name').text(state.dcTarget.username);
@@ -1606,7 +1765,7 @@
             case 'SOCIAL_HELLO':
                 state.nonce = data.nonce;
                 state.isAuthing = false;
-                attemptSocialAuth();
+                attemptSocialAuth(false);
                 return true;
 
             case 'SOCIAL_AUTH_OK':
@@ -1616,6 +1775,7 @@
                     clearTimeout(state.authRetryTimer);
                     state.authRetryTimer = null;
                 }
+                resolveAuthWaiters(true);
                 if (typeof window.updateProfileRatingsDisplay === 'function') {
                     window.updateProfileRatingsDisplay();
                 }
@@ -1623,6 +1783,9 @@
 
             case 'SOCIAL_ERROR':
                 notifyToast(data.reason || 'Social action failed.', 'error');
+                if (!state.authedWallet && state.authWaiters.length > 0) {
+                    resolveAuthWaiters(false);
+                }
                 return true;
 
             case 'SOCIAL_INFO':
@@ -2199,10 +2362,15 @@
             }
         });
 
-        $('#btn-open-create-club').click(() => {
+        $('#btn-open-create-club').click(async () => {
+            const ctx = getBridge().getContext ? getBridge().getContext() : {};
             if (!state.authedWallet) {
-                notifyToast('Connect your wallet to found a club.', 'warn');
-                return;
+                if (!ctx.wallet) {
+                    notifyToast('Connect your wallet to found a club.', 'warn');
+                    return;
+                }
+                const ok = await ensureAuthenticated();
+                if (!ok) return;
             }
             $('#create-club-modal').removeClass('hidden-element');
         });
@@ -2235,7 +2403,8 @@
         });
 
         $('#privacy-challenges-select, #privacy-dms-select').change(() => {
-            if (!state.authedWallet) {
+            const ctx = getBridge().getContext ? getBridge().getContext() : {};
+            if (!state.authedWallet && !ctx.wallet) {
                 notifyToast('Connect your wallet to save privacy preferences.', 'warn');
                 return;
             }
@@ -2244,6 +2413,14 @@
                 challenges: $('#privacy-challenges-select').val(),
                 dms: $('#privacy-dms-select').val()
             });
+        });
+
+        $(document).on('click', '[data-siwe-signin]', async function () {
+            const $btn = $(this);
+            const orig = $btn.text();
+            $btn.prop('disabled', true).text('Signing In...');
+            const ok = await ensureAuthenticated();
+            if (!ok) $btn.prop('disabled', false).text(orig);
         });
 
         // Moderation Inbox & Appeals UI events
@@ -2321,9 +2498,16 @@
                 return;
             }
             mergeClaims(wallet, []);
+            renderFriendsAndFollowing();
+            renderDmThreads();
             updateNotificationBadges();
             setTimeout(() => verifyPendingClaimsOnChain(), 600);
-            attemptSocialAuth();
+            // Passive silent auth ONLY (never pops up wallet on connect)
+            attemptSocialAuth(false);
+        },
+        ensureAuthenticated,
+        onDelegatedSessionReady() {
+            if (!state.authedWallet) attemptSocialAuth(false);
         },
         registerPendingClaim: registerPendingClaimLocalAndServer,
         clearPendingClaim: clearPendingClaimLocalAndServer,
@@ -2356,7 +2540,7 @@
         bindDomEvents();
         setupPresenceTrackers();
 
-        setTimeout(() => { if (!state.authedWallet) attemptSocialAuth(); }, 900);
-        setTimeout(() => { if (!state.authedWallet) attemptSocialAuth(); }, 2500);
+        setTimeout(() => { if (!state.authedWallet) attemptSocialAuth(false); }, 900);
+        setTimeout(() => { if (!state.authedWallet) attemptSocialAuth(false); }, 2500);
     });
 })();

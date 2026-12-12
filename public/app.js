@@ -98,8 +98,8 @@ var evalReqCounter = 0;
 var openingCountdownInterval = null;
 
 const STORAGE_KEY = 'litchess_game_state';
-const SESSION_DELEGATE_PREFIX = 'litchess_delegate_v2_';
-const LEGACY_DELEGATE_PREFIX = 'litchess_delegate_auth_';
+const SESSION_DELEGATE_PREFIX = 'litchess_delegate_siwe_v1_';
+const LEGACY_DELEGATE_PREFIXES = ['litchess_delegate_auth_', 'litchess_delegate_v2_'];
 const VAULT_DELEGATE_PREFIX = 'litchess_vault_key_';
 const DELEGATE_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -141,15 +141,52 @@ async function syncServerPublicConfig() {
 
 let pendingDelegatePromise = null;
 
-function purgeLegacyLocalStorageDelegate(cleanWallet) {
-    try { localStorage.removeItem(LEGACY_DELEGATE_PREFIX + cleanWallet); } catch (_) {}
+function purgeLegacyDelegatedSessions(cleanWallet) {
+    LEGACY_DELEGATE_PREFIXES.forEach((prefix) => {
+        try { localStorage.removeItem(prefix + cleanWallet); } catch (_) {}
+        try { sessionStorage.removeItem(prefix + cleanWallet); } catch (_) {}
+    });
+}
+
+function generateSiweNonce() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(8)))
+        .map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function buildSiweDelegatedSessionMessage({ walletAddress, delegateAddress, issuedAtMs, expiresAtMs, nonce }) {
+    const domain = (window.location && window.location.host) ? window.location.host : 'localhost';
+    const uri = (window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : `https://${domain}`;
+    const checksumWallet = ethers.utils.getAddress(walletAddress);
+    const checksumDelegate = ethers.utils.getAddress(delegateAddress);
+    const chainId = Number(ACTIVE_CHAIN_ID || 4441);
+    const issuedAtIso = new Date(issuedAtMs).toISOString();
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+
+    return [
+        `${domain} wants you to sign in with your Ethereum account:`,
+        checksumWallet,
+        '',
+        'Sign in to LitChess to authorize a temporary 24-hour browser session key (no gas fee, no on-chain transaction).',
+        '',
+        `URI: ${uri}`,
+        'Version: 1',
+        `Chain ID: ${chainId}`,
+        `Nonce: ${nonce}`,
+        `Issued At: ${issuedAtIso}`,
+        `Expiration Time: ${expiresAtIso}`,
+        'Resources:',
+        `- urn:litchess:delegate:${checksumDelegate}`
+    ].join('\n');
 }
 
 function getCachedDelegatedSession(walletAddress) {
     if (!walletAddress) return null;
     const cleanWallet = walletAddress.toLowerCase();
-    purgeLegacyLocalStorageDelegate(cleanWallet);
+    purgeLegacyDelegatedSessions(cleanWallet);
     const storageKey = SESSION_DELEGATE_PREFIX + cleanWallet;
+    const currentHost = (window.location && window.location.host) ? window.location.host.toLowerCase() : '';
     try {
         const cachedRaw = sessionStorage.getItem(storageKey);
         if (cachedRaw) {
@@ -159,20 +196,27 @@ function getCachedDelegatedSession(walletAddress) {
                 cached.delegatePrivateKey &&
                 cached.delegateAddress &&
                 cached.delegateSignature &&
+                cached.delegateMessage &&
                 cached.delegateExpiresAt &&
+                (!cached.domain || cached.domain.toLowerCase() === currentHost) &&
+                (!cached.chainId || Number(cached.chainId) === Number(ACTIVE_CHAIN_ID || 4441)) &&
                 Date.now() < Number(cached.delegateExpiresAt) - 60000
             ) {
                 const delegateWallet = new ethers.Wallet(cached.delegatePrivateKey);
                 const cleanDelegate = delegateWallet.address.toLowerCase();
                 const expMs = Number(cached.delegateExpiresAt);
-                const expectedMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}_${expMs}`;
-                const recovered = ethers.utils.verifyMessage(expectedMsg, cached.delegateSignature).toLowerCase();
-                if (recovered === cleanWallet && cleanDelegate === cached.delegateAddress.toLowerCase()) {
+                const recovered = ethers.utils.verifyMessage(cached.delegateMessage, cached.delegateSignature).toLowerCase();
+                if (
+                    recovered === cleanWallet &&
+                    cleanDelegate === cached.delegateAddress.toLowerCase() &&
+                    cached.delegateMessage.toLowerCase().includes(`urn:litchess:delegate:${cleanDelegate}`)
+                ) {
                     return {
                         delegateWallet,
                         delegateAddress: cleanDelegate,
                         delegateSignature: cached.delegateSignature,
-                        delegateExpiresAt: expMs
+                        delegateExpiresAt: expMs,
+                        delegateMessage: cached.delegateMessage
                     };
                 }
             }
@@ -198,24 +242,40 @@ async function getOrCreateDelegatedSession(walletAddress, signerInstance) {
         try {
             const delegateWallet = ethers.Wallet.createRandom();
             const cleanDelegate = delegateWallet.address.toLowerCase();
-            const delegateExpiresAt = Date.now() + DELEGATE_TTL_MS;
-            const expectedMsg = `LITCHESS_DELEGATE_${cleanWallet}_${cleanDelegate}_${delegateExpiresAt}`;
-            const delegateSignature = await signerInstance.signMessage(expectedMsg);
+            const issuedAtMs = Date.now();
+            const delegateExpiresAt = issuedAtMs + DELEGATE_TTL_MS;
+            const nonce = generateSiweNonce();
+            const delegateMessage = buildSiweDelegatedSessionMessage({
+                walletAddress: cleanWallet,
+                delegateAddress: cleanDelegate,
+                issuedAtMs,
+                expiresAtMs: delegateExpiresAt,
+                nonce
+            });
+            const delegateSignature = await signerInstance.signMessage(delegateMessage);
 
             const payload = {
                 wallet: cleanWallet,
+                domain: (window.location && window.location.host) ? window.location.host.toLowerCase() : '',
+                chainId: Number(ACTIVE_CHAIN_ID || 4441),
                 delegateAddress: cleanDelegate,
                 delegatePrivateKey: delegateWallet.privateKey,
                 delegateSignature,
-                delegateExpiresAt
+                delegateExpiresAt,
+                delegateMessage
             };
             sessionStorage.setItem(storageKey, JSON.stringify(payload));
-            return {
+            const bundle = {
                 delegateWallet,
                 delegateAddress: cleanDelegate,
                 delegateSignature,
-                delegateExpiresAt
+                delegateExpiresAt,
+                delegateMessage
             };
+            if (window.LitSocial && typeof window.LitSocial.onDelegatedSessionReady === 'function') {
+                setTimeout(() => window.LitSocial.onDelegatedSessionReady(), 0);
+            }
+            return bundle;
         } finally {
             pendingDelegatePromise = null;
         }
@@ -1427,8 +1487,17 @@ async function handleCreatePositionBounty() {
     const fenHash = ethers.utils.id(validFen);
 
     try {
-        $('#btn-submit-bounty').prop('disabled', true).text("Locking Bounty On-Chain...");
-        await getOrCreateDelegatedSession(userWalletAddress, signer);
+        $('#btn-submit-bounty').prop('disabled', true).text("Signing Session...");
+        if (window.LitSocial && typeof window.LitSocial.ensureAuthenticated === 'function') {
+            const authed = await window.LitSocial.ensureAuthenticated();
+            if (!authed) {
+                showToast("Sign-In With Ethereum is required to register your Position Bounty.", "warn");
+                return;
+            }
+        } else {
+            await getOrCreateDelegatedSession(userWalletAddress, signer);
+        }
+        $('#btn-submit-bounty').text("Locking Bounty On-Chain...");
         const tx = await chessContractInstance.createPositionBounty(
             bountyId,
             fenHash,
@@ -1463,6 +1532,9 @@ async function handleCancelPositionBounty(bountyId, btnEl) {
     const $btn = btnEl ? $(btnEl) : null;
     try {
         if ($btn) $btn.prop('disabled', true).text("Refunding...");
+        if (window.LitSocial && typeof window.LitSocial.ensureAuthenticated === 'function') {
+            await window.LitSocial.ensureAuthenticated();
+        }
         const tx = await chessContractInstance.cancelPositionBounty(ensureBytes32Hex(bountyId));
         showToast("Cancelling Position Bounty & refunding reward...", "info");
         await tx.wait();
@@ -1476,7 +1548,7 @@ async function handleCancelPositionBounty(bountyId, btnEl) {
     }
 }
 
-function handleChallengePositionBounty(bountyId) {
+async function handleChallengePositionBounty(bountyId) {
     if (!userWalletAddress) {
         showToast("Connect your Web3 wallet to challenge a Position Bounty.", "warn");
         connectWeb3Wallet();
@@ -1490,6 +1562,10 @@ function handleChallengePositionBounty(bountyId) {
         showToast("Connecting to bounty network...", "warn");
         connectLobbyTelemetrySocket();
         return;
+    }
+    if (window.LitSocial && typeof window.LitSocial.ensureAuthenticated === 'function') {
+        const authed = await window.LitSocial.ensureAuthenticated();
+        if (!authed) return;
     }
     lobbySocket.send(JSON.stringify({ type: 'BOUNTY_CHALLENGE_REQUEST', bountyId }));
     $('#bounties-modal').addClass('hidden-element');
@@ -3403,8 +3479,8 @@ async function connectWeb3Wallet() {
         web3Provider = provider;
         chessContractInstance = new ethers.Contract(CONTRACT_ADDRESS, getActiveContractAbi(), signer);
 
-        await getOrCreateDelegatedSession(userWalletAddress, signer);
-
+        // Do NOT auto-trigger a wallet signature popup on connect — request EIP-4361 (SIWE)
+        // sign-in only when the user explicitly signs in, starts a match, or takes a social action.
         const truncated = userWalletAddress.slice(0, 6) + "..." + userWalletAddress.slice(-4);
         $('#wallet-address').text(truncated);
         $('#btn-connect-wallet-landing').text(`❌ DISCONNECT (${truncated})`).addClass('btn-wallet-disconnect');
@@ -3790,7 +3866,8 @@ async function authenticateSocketForRatedIdentity(sockRef, nonce) {
             signature: sig,
             delegateAddress: delegateBundle.delegateAddress,
             delegateSignature: delegateBundle.delegateSignature,
-            delegateExpiresAt: delegateBundle.delegateExpiresAt
+            delegateExpiresAt: delegateBundle.delegateExpiresAt,
+            delegateMessage: delegateBundle.delegateMessage
         }));
         return true;
     }
@@ -4471,6 +4548,7 @@ function handleStandardP2PMessage(data, isRestored = false) {
                                         delegateAddress: delegateBundle.delegateAddress,
                                         delegateSignature: delegateBundle.delegateSignature,
                                         delegateExpiresAt: delegateBundle.delegateExpiresAt,
+                                        delegateMessage: delegateBundle.delegateMessage,
                                         isPaidMode: true
                                     }));
                                 }
