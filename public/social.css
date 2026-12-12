@@ -828,7 +828,29 @@
 
 @media (max-width: 600px) {
     .prof-ratings-grid { grid-template-columns: repeat(2, 1fr); }
-    .home-social-popover { width: 270px; right: -40px; }
+    .btn-social-bell {
+        padding: 6px 9px;
+        font-size: 12px;
+        border-radius: 7px;
+    }
+    .home-social-popover {
+        position: fixed;
+        top: 64px;
+        left: 12px;
+        right: 12px;
+        width: auto;
+        max-width: 360px;
+        margin: 0 auto;
+        max-height: 70vh;
+        max-height: 70dvh;
+    }
+    .mod-standing-bar {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+    .mod-notices-scroll {
+        max-height: 46dvh;
+    }
 }
 
 /* --- Persistent Claimable Stakes & Refunds Notification Bar & Drawer --- */

@@ -1307,7 +1307,7 @@ function renderBountiesList(bountiesData) {
     const active = cachedBountiesData.active || [];
     const claimed = cachedBountiesData.claimed || [];
 
-    $('#bounties-count-pill-home').text(active.length).toggleClass('hidden-element', active.length === 0);
+    $('#bounties-count-pill-home, #mob-nav-badge-bounties').text(active.length).toggleClass('hidden-element', active.length === 0);
 
     const activeBox = $('#bounties-active-list').empty();
     if (active.length === 0) {
@@ -1867,6 +1867,7 @@ async function refreshVaultStatus() {
         $('#vault-escrow-bal').text(`${cachedVaultBalanceEth.toFixed(4)} zkLTC`);
         $('#vault-bal-pill-home').text(balShort);
         $('#vault-bal-pill-arena').text(balShort);
+        $('#mob-nav-vault-label').text(Number(balShort) > 0 ? `${balShort}` : 'Vault');
 
         const nowSec = Math.floor(Date.now() / 1000);
         cachedVaultSession = {
@@ -5098,7 +5099,7 @@ function connectLobbyTelemetrySocket() {
                     if (data.activeGames !== undefined) $('#active-games').text(data.activeGames);
                     if (data.playersOnline !== undefined) $('#players-online').text(data.playersOnline);
                     if (data.activeBountiesCount !== undefined) {
-                        $('#bounties-count-pill-home').text(data.activeBountiesCount).toggleClass('hidden-element', Number(data.activeBountiesCount) === 0);
+                        $('#bounties-count-pill-home, #mob-nav-badge-bounties').text(data.activeBountiesCount).toggleClass('hidden-element', Number(data.activeBountiesCount) === 0);
                     }
 
                     const listEl = $('#live-matches-list').empty();
@@ -5829,11 +5830,14 @@ function setupUIPerMode() {
 
 function updateFloatingControls() {
     var $fc = $('#floating-controls');
-    if ($('#arena-app-wrapper').is(':visible')) {
+    var inArena = $('#arena-app-wrapper').is(':visible');
+    var mobileSheetOpen = !$('#settings-panel').hasClass('hidden-element') || !$('#challenge-link-display').hasClass('hidden-element');
+    if (inArena) {
         $fc.removeClass('hidden-element');
-        $('#btn-create-challenge').toggleClass('hidden-element', currentMode === 'solo');
+        $('#btn-create-challenge, #mob-more-create-challenge').toggleClass('hidden-element', currentMode === 'solo');
     } else {
-        $fc.addClass('hidden-element');
+        if (!mobileSheetOpen) $fc.addClass('hidden-element');
+        $('#mob-more-create-challenge').addClass('hidden-element');
     }
 }
 
@@ -6223,6 +6227,154 @@ $(document).ready(function () {
     });
 
     $('#btn-find-match').off('click').on('click', handleFindMatchButtonClick);
+
+    // =========================================================================
+    // MOBILE-ONLY BOTTOM NAVIGATION BAR & COLLAPSIBLE ARENA ⋯ MENU
+    // =========================================================================
+    function setMobileNavActive(tabKey) {
+        $('#mobile-bottom-nav .mob-nav-btn').removeClass('active');
+        if (tabKey) $(`#mobile-bottom-nav .mob-nav-btn[data-mob-nav="${tabKey}"]`).addClass('active');
+    }
+
+    function closeArenaMoreDrawer() {
+        $('#arena-more-drawer').addClass('hidden-element');
+        $('#btn-arena-more-toggle').removeClass('open');
+    }
+
+    function closeMobileSettingsSheet() {
+        $('#settings-panel').addClass('hidden-element');
+        if (!$('#arena-app-wrapper').is(':visible') && $('#challenge-link-display').hasClass('hidden-element')) {
+            $('#floating-controls').addClass('hidden-element');
+        }
+        setMobileNavActive('play');
+    }
+
+    function toggleMobileSettingsSheet() {
+        const $panel = $('#settings-panel');
+        const willOpen = $panel.hasClass('hidden-element');
+        closeArenaMoreDrawer();
+        if (willOpen) {
+            $('#floating-controls').removeClass('hidden-element');
+            $panel.removeClass('hidden-element');
+            setMobileNavActive('settings');
+        } else {
+            closeMobileSettingsSheet();
+        }
+    }
+
+    function scrollElementIntoViewSmooth(selector) {
+        const el = document.querySelector(selector);
+        if (el && typeof el.scrollIntoView === 'function') {
+            el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+    }
+
+    $('#mob-nav-play').click(() => {
+        closeArenaMoreDrawer();
+        $('#settings-panel').addClass('hidden-element');
+        $('#bounties-modal, #vault-modal, #moderation-inbox-modal, #player-profile-modal').addClass('hidden-element');
+        setMobileNavActive('play');
+        if ($('#arena-app-wrapper').is(':visible')) {
+            scrollElementIntoViewSmooth('.board-panel');
+        } else {
+            const hero = document.getElementById('home-view-container');
+            if (hero) hero.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+    });
+
+    $('#mob-nav-bounties').click(() => {
+        closeArenaMoreDrawer();
+        $('#settings-panel').addClass('hidden-element');
+        setMobileNavActive('bounties');
+        openBountiesModal();
+    });
+
+    $('#mob-nav-vault').click(() => {
+        closeArenaMoreDrawer();
+        $('#settings-panel').addClass('hidden-element');
+        setMobileNavActive('vault');
+        openVaultModal();
+    });
+
+    $('#mob-nav-hub').click(() => {
+        closeArenaMoreDrawer();
+        $('#settings-panel').addClass('hidden-element');
+        $('#bounties-modal, #vault-modal').addClass('hidden-element');
+        setMobileNavActive('hub');
+        if (!$('#arena-app-wrapper').is(':visible')) {
+            $('.mode-btn[data-mode="2p"]').click();
+        }
+        setTimeout(() => scrollElementIntoViewSmooth('.social-panel'), 90);
+    });
+
+    $('#mob-nav-settings').click(() => {
+        toggleMobileSettingsSheet();
+    });
+
+    $('#btn-close-settings-mobile').click(() => {
+        closeMobileSettingsSheet();
+    });
+
+    $('#btn-close-challenge-box-mobile').click(() => {
+        $('#challenge-link-display').addClass('hidden-element');
+    });
+
+    // Reset active bottom nav highlight when modals close
+    $('#btn-close-bounties-modal, #btn-close-vault-modal').click(() => {
+        setMobileNavActive('play');
+    });
+
+    // Collapsible Arena ⋯ Drawer
+    $('#btn-arena-more-toggle').click((e) => {
+        e.stopPropagation();
+        const $drawer = $('#arena-more-drawer');
+        const opening = $drawer.hasClass('hidden-element');
+        $drawer.toggleClass('hidden-element', !opening);
+        $('#btn-arena-more-toggle').toggleClass('open', opening);
+    });
+
+    $('#mob-more-create-challenge').click(() => {
+        closeArenaMoreDrawer();
+        createChallengeLink();
+    });
+    $('#mob-more-copy-pgn').click(() => {
+        closeArenaMoreDrawer();
+        $('#btn-copy-pgn').click();
+    });
+    $('#mob-more-copy-fen').click(() => {
+        closeArenaMoreDrawer();
+        $('#btn-copy-fen').click();
+    });
+    $('#mob-more-bounties').click(() => {
+        closeArenaMoreDrawer();
+        openBountiesModal();
+    });
+    $('#mob-more-vault').click(() => {
+        closeArenaMoreDrawer();
+        openVaultModal();
+    });
+    $('#mob-more-moderation').click(() => {
+        closeArenaMoreDrawer();
+        if (window.LitSocial && typeof window.LitSocial.openModerationInbox === 'function') {
+            window.LitSocial.openModerationInbox();
+        }
+    });
+    $('#mob-more-settings').click(() => {
+        toggleMobileSettingsSheet();
+    });
+
+    $(document).on('click', (e) => {
+        if (!$(e.target).closest('#arena-more-menu-wrap').length) {
+            closeArenaMoreDrawer();
+        }
+        if (
+            window.innerWidth <= 600 &&
+            !$('#settings-panel').hasClass('hidden-element') &&
+            !$(e.target).closest('#settings-panel, #mob-nav-settings, #mob-more-settings, #btn-toggle-settings').length
+        ) {
+            closeMobileSettingsSheet();
+        }
+    });
 
     // Sync public contract config first, then reconnect wallet & check invite/restore state
     syncServerPublicConfig().finally(() => {

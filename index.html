@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>LitChess — Institutional Decentralized Chess Protocol</title>
     <link rel="stylesheet" href="https://unpkg.com/@chrisoakman/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css">
     <link rel="stylesheet" href="style.css">
@@ -324,12 +324,12 @@
 
             <label for="dc-time-control">Time Control:</label>
             <select id="dc-time-control">
-                <option value="bullet">⚡ Bullet (1+0)</option>
-                <option value="blitz" selected>🔥 Blitz (3+0)</option>
-                <option value="blitz3_2">🔥 Blitz (3+2)</option>
-                <option value="blitz5">🔥 Blitz (5+0)</option>
-                <option value="rapid">⏱️ Rapid (10+0)</option>
-            </select>
+    <option value="bullet">⚡ Bullet (1+0)</option>
+    <option value="blitz" selected>🔥 Blitz (3+0)</option>
+    <option value="blitz3_2">🔥 Blitz (3+2)</option>
+    <option value="blitz5">🔥 Blitz (5+0)</option>
+    <option value="rapid">⏱️ Rapid (10+0)</option>
+</select>
 
             <div class="payment-toggle-wrapper">
                 <span class="toggle-label" id="dc-free-label">Free Duel</span>
@@ -387,7 +387,7 @@
         </div>
     </div>
 
-    <!-- MODERATION INBOX & APPEALS MODAL -->
+    <!-- ====================== MODERATION INBOX & APPEALS MODAL ====================== -->
     <div id="moderation-inbox-modal" class="modal-backdrop hidden-element">
         <div class="modal-card mod-inbox-modal-card">
             <div class="profile-modal-top">
@@ -424,7 +424,7 @@
             <div class="protocol-badge">
                 <span class="pulse-dot"></span> LITVM ZERO-TRUST ESCROW PROTOCOL V2
             </div>
-            <div class="landing-wallet-anchor" style="display:flex; align-items:center; gap:10px; position:relative; flex-wrap:wrap; justify-content:flex-end;">
+            <div class="landing-wallet-anchor">
                 <a href="https://litchess.gitbook.io/litchess-docs" target="_blank" rel="noopener noreferrer" id="link-home-docs" class="btn-home-docs" title="Read LitChess Documentation">📖 Docs</a>
                 <button id="btn-open-bounties-home" class="btn-bounty-pill" title="Open Custom-FEN Position Bounties">
                     🎯 Bounties <span id="bounties-count-pill-home" class="notif-pill hidden-element">0</span>
@@ -486,6 +486,7 @@
                 <div id="search-dropdown-home" class="search-autocomplete-dropdown hidden-element"></div>
             </div>
 
+            <!-- Legacy hidden fallback anchors preserved for safety -->
             <div id="search-result-display-home" class="hidden-element search-res-home">
                 <div class="search-user-meta">
                     <strong id="found-username-home"></strong>
@@ -497,6 +498,7 @@
                 </div>
             </div>
 
+            <!-- Live Matches Ticker on Homepage -->
             <div id="live-matches-ticker" class="live-ticker-box hidden-element">
                 <div class="ticker-header">🔴 LIVE ARENA BATTLES (CLICK TO SPECTATE)</div>
                 <div id="live-matches-list" class="ticker-items"></div>
@@ -505,6 +507,7 @@
 
         <div class="homepage-footer">
             <span class="left-foot">⚡ Powered by LitVM • Zero-Trust EIP-712 Settlement</span>
+            <!-- UPDATE YOUR LIVE TELEGRAM & X URLS BELOW -->
             <div class="homepage-contact-links" aria-label="Contact Links">
                 <span class="contact-label">Contact:</span>
                 <a href="https://t.me/LitChesser" target="_blank" rel="noopener noreferrer" class="contact-link-pill contact-tg" title="Join LitChess on Telegram">
@@ -531,6 +534,7 @@
             </div>
             <hr style="margin-top:8px;">
 
+            <!-- Debounced Multi-Result Search -->
             <div class="arena-search-wrap">
                 <div class="search-box">
                     <input type="text" id="search-user-input" autocomplete="off" placeholder="Search player or 0x...">
@@ -539,6 +543,7 @@
                 <div id="search-dropdown-arena" class="search-autocomplete-dropdown hidden-element"></div>
             </div>
 
+            <!-- Legacy fallback hidden container -->
             <div id="search-result-display" class="hidden-element">
                 <div>
                     <div id="found-username"></div>
@@ -550,6 +555,7 @@
                 </div>
             </div>
 
+            <!-- Persistent Claimable Stakes & Refunds Notification Inbox -->
             <div id="arena-claims-wrapper" class="claims-notif-wrapper hidden-element">
                 <button id="btn-toggle-claims-drawer" class="claims-notif-bar" type="button" title="View &amp; Claim Pending zkLTC Stakes">
                     <span class="claims-bar-left">💰 Unclaimed Stakes</span>
@@ -571,6 +577,7 @@
                 </button>
             </div>
 
+            <!-- Social Navigation Tabs -->
             <div class="social-tabs" role="tablist">
                 <button class="social-tab-btn active" data-tab="friends" title="Friends & Following">Friends</button>
                 <button class="social-tab-btn" data-tab="requests" title="Friend Requests">
@@ -583,13 +590,14 @@
                 <button class="social-tab-btn" data-tab="feed" title="Activity & Top Players">Feed</button>
             </div>
 
+            <!-- TAB 1: FRIENDS & FOLLOWING -->
             <div id="social-pane-friends" class="social-tab-pane">
                 <div class="social-subhead">
                     <span>Mutual Friends</span>
                     <small id="friends-online-count" class="muted-counter">0 online</small>
                 </div>
                 <div id="friends-list" class="social-scroll-list">
-                    <div class="social-empty-state">Connect wallet to sync your friends &amp; live status.</div>
+                    <div class="social-empty-state">Connect wallet to sync your friends & live status.</div>
                 </div>
 
                 <div class="social-subhead" style="margin-top:10px;">
@@ -597,10 +605,11 @@
                     <small id="following-count" class="muted-counter">0</small>
                 </div>
                 <div id="following-list" class="social-scroll-list social-scroll-compact">
-                    <div class="social-empty-state">Follow top players to track &amp; spectate them.</div>
+                    <div class="social-empty-state">Follow top players to track & spectate them.</div>
                 </div>
             </div>
 
+            <!-- TAB 2: REQUESTS & BLOCKED -->
             <div id="social-pane-requests" class="social-tab-pane hidden-element">
                 <div class="social-subhead"><span>Incoming Requests</span></div>
                 <div id="incoming-requests-list" class="social-scroll-list social-scroll-compact">
@@ -618,6 +627,7 @@
                 </div>
             </div>
 
+            <!-- TAB 3: DIRECT MESSAGES (INBOX + CHAT) -->
             <div id="social-pane-dms" class="social-tab-pane hidden-element">
                 <div id="dm-threads-view" class="dm-view-stack">
                     <div class="social-subhead"><span>Inbox Conversations</span></div>
@@ -643,6 +653,7 @@
                 </div>
             </div>
 
+            <!-- TAB 4: CLUBS / GUILDS -->
             <div id="social-pane-clubs" class="social-tab-pane hidden-element">
                 <div class="social-subhead">
                     <span>Clubs &amp; Guilds</span>
@@ -654,6 +665,7 @@
                 </div>
             </div>
 
+            <!-- TAB 5: LIVE ACTIVITY FEED & GLOBAL LEADERBOARD -->
             <div id="social-pane-feed" class="social-tab-pane hidden-element">
                 <div class="feed-subtabs">
                     <button id="feed-subtab-activity" class="feed-sub-btn active">⚡ Activity</button>
@@ -674,6 +686,7 @@
                 </div>
             </div>
 
+            <!-- Tournament Standings Box (Shown in Tourney Mode) -->
             <div id="tourney-standings-box" class="hidden-element" style="margin-top:10px;">
                 <h4>🏆 Arena Standings</h4>
                 <div id="tourney-leaderboard-list" class="tourney-leaderboard"></div>
@@ -685,7 +698,7 @@
         <!-- CENTER PANEL: Interactive Chess Arena -->
         <div class="panel board-panel">
             <div class="game-info-bar">
-                <div class="wallet-node-wrapper" style="flex-wrap:wrap;">
+                <div class="wallet-node-wrapper">
                     <span class="node-indicator"></span>
                     <span>Wallet: </span><span id="wallet-address">Not Connected</span>
                     <button id="btn-connect-wallet-arena" class="btn-wallet-sm">Connect</button>
@@ -693,11 +706,23 @@
                     <button id="btn-open-bounties-arena" class="btn-wallet-sm btn-bounty-sm" title="Custom-FEN Position Bounties">🎯 Bounties</button>
                     <button id="btn-claim-payout" class="btn-wallet-sm hidden-element" style="background:#10b981; color:#04130b;">💰 Claim Payout</button>
                 </div>
-                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <div class="game-status-cluster">
                     <span id="gladiator-cut-badge" class="gladiator-badge hidden-element" title="Live Spectator Prediction Pool — 3% routes to competing players' Vaults">🏟️ Pool: 0 zkLTC</span>
                     <span id="cube-multiplier-badge" class="cube-badge hidden-element" title="Active Doubling Cube Stakes">🎲 1x</span>
                     <span id="tx-status-badge" class="tx-badge hidden-element">⛓️ Settling...</span>
                     <span id="game-phase" class="game-state-ticker">Status: Idle</span>
+                    <div id="arena-more-menu-wrap" class="arena-more-menu-wrap">
+                        <button type="button" id="btn-arena-more-toggle" class="btn-arena-more" aria-label="More Arena Tools" title="More Arena Tools">⋯</button>
+                        <div id="arena-more-drawer" class="arena-more-drawer hidden-element">
+                            <button type="button" id="mob-more-create-challenge" class="arena-more-item">🔗 Create Challenge Link</button>
+                            <button type="button" id="mob-more-copy-pgn" class="arena-more-item">📋 Copy PGN</button>
+                            <button type="button" id="mob-more-copy-fen" class="arena-more-item">🧬 Copy FEN</button>
+                            <button type="button" id="mob-more-bounties" class="arena-more-item">🎯 Position Bounties</button>
+                            <button type="button" id="mob-more-vault" class="arena-more-item">🏦 Session Vault</button>
+                            <button type="button" id="mob-more-moderation" class="arena-more-item">🛡️ Moderation Inbox</button>
+                            <button type="button" id="mob-more-settings" class="arena-more-item">⚙️ Arena Settings</button>
+                        </div>
+                    </div>
                 </div>
             </div>
 
@@ -714,6 +739,7 @@
                     <div class="eval-text-overlay" id="eval-text">0.0</div>
                 </div>
                 <div class="match-arena-wrapper">
+                    <!-- Opponent Bar -->
                     <div class="player-tag-bar opponent-metadata-identity">
                         <span class="player-avatar" id="opponent-avatar">🤖</span>
                         <div class="player-meta-stack">
@@ -730,10 +756,12 @@
                         <div id="opponent-clock" class="chess-clock">03:00</div>
                     </div>
 
+                    <!-- Chessboard Frame -->
                     <div class="chessboard-frame" id="board-frame-wrapper" title="Right-click to clear premoves">
                         <div id="myBoard" style="width:100%"></div>
                     </div>
 
+                    <!-- User Bar -->
                     <div class="player-tag-bar player-metadata-identity">
                         <span class="player-avatar">⚔️</span>
                         <div class="player-meta-stack">
@@ -806,12 +834,12 @@
 
                 <label for="time-control-select">Time Control Format:</label>
                 <select id="time-control-select">
-                    <option value="bullet">⚡ Bullet (1+0)</option>
-                    <option value="blitz" selected>🔥 Blitz (3+0)</option>
-                    <option value="blitz3_2">🔥 Blitz (3+2)</option>
-                    <option value="blitz5">🔥 Blitz (5+0)</option>
-                    <option value="rapid">⏱️ Rapid (10+0)</option>
-                </select>
+    <option value="bullet">⚡ Bullet (1+0)</option>
+    <option value="blitz" selected>🔥 Blitz (3+0)</option>
+    <option value="blitz3_2">🔥 Blitz (3+2)</option>
+    <option value="blitz5">🔥 Blitz (5+0)</option>
+    <option value="rapid">⏱️ Rapid (10+0)</option>
+</select>
 
                 <div id="side-pref-container">
                     <label>Color Preference:</label>
@@ -953,7 +981,10 @@
     <div id="floating-controls" class="hidden-element">
         <button id="btn-create-challenge" class="btn-floating-challenge">🔗 Create Challenge Link</button>
         <div id="challenge-link-display" class="hidden-element challenge-link-box">
-            <strong>Share Direct Challenge URL:</strong><br>
+            <div class="mobile-sheet-head">
+                <strong>Share Direct Challenge URL:</strong>
+                <button type="button" id="btn-close-challenge-box-mobile" class="btn-mobile-sheet-close" title="Close">✕</button>
+            </div>
             <span id="challenge-link-text"></span>
             <div style="display:flex; gap:6px; margin-top:6px;">
                 <button id="btn-copy-challenge-link" style="flex:1;">Copy Link</button>
@@ -962,7 +993,10 @@
         </div>
         <button id="btn-toggle-settings" class="btn-floating-settings">⚙️ Preferences</button>
         <div id="settings-panel" class="hidden-element">
-            <h4 style="margin-top:0;">⚙️ Arena Settings</h4>
+            <div class="mobile-sheet-head">
+                <h4 style="margin:0;">⚙️ Arena Settings</h4>
+                <button type="button" id="btn-close-settings-mobile" class="btn-mobile-sheet-close" title="Close">✕</button>
+            </div>
             <label style="display:flex; align-items:center; gap:8px; font-size:13px; cursor:pointer;">
                 <input type="checkbox" id="sound-toggle" checked style="width:auto; margin:0;"> Acoustic Synthesizer Sounds
             </label>
@@ -998,6 +1032,30 @@
             </select>
         </div>
     </div>
+
+    <!-- ====== MOBILE-ONLY BOTTOM NAVIGATION BAR (HIDDEN ON DESKTOP > 600px) ====== -->
+    <nav id="mobile-bottom-nav" class="mobile-bottom-nav" aria-label="Mobile Navigation">
+        <button type="button" id="mob-nav-play" class="mob-nav-btn active" data-mob-nav="play">
+            <span class="mob-nav-icon">♟️</span>
+            <span class="mob-nav-label">Play</span>
+        </button>
+        <button type="button" id="mob-nav-bounties" class="mob-nav-btn" data-mob-nav="bounties">
+            <span class="mob-nav-icon">🎯<span id="mob-nav-badge-bounties" class="mob-nav-badge hidden-element">0</span></span>
+            <span class="mob-nav-label">Bounties</span>
+        </button>
+        <button type="button" id="mob-nav-vault" class="mob-nav-btn" data-mob-nav="vault">
+            <span class="mob-nav-icon">🏦</span>
+            <span class="mob-nav-label" id="mob-nav-vault-label">Vault</span>
+        </button>
+        <button type="button" id="mob-nav-hub" class="mob-nav-btn" data-mob-nav="hub">
+            <span class="mob-nav-icon">👥<span id="mob-nav-badge-hub" class="mob-nav-badge hidden-element">0</span></span>
+            <span class="mob-nav-label">Hub</span>
+        </button>
+        <button type="button" id="mob-nav-settings" class="mob-nav-btn" data-mob-nav="settings">
+            <span class="mob-nav-icon">⚙️</span>
+            <span class="mob-nav-label">Settings</span>
+        </button>
+    </nav>
 
     <footer class="branding-footer">
         <span class="left-foot">⚡ Powered by LitVM • Zero-Trust V2 Protocol</span>

@@ -509,7 +509,7 @@
 
         $('#badge-tab-requests').text(reqCount).toggleClass('hidden-element', reqCount === 0);
         $('#badge-tab-dms').text(dmCount).toggleClass('hidden-element', dmCount === 0);
-        $('#social-bell-badge-home').text(total).toggleClass('hidden-element', total === 0);
+        $('#social-bell-badge-home, #mob-nav-badge-hub').text(total).toggleClass('hidden-element', total === 0);
 
         renderArenaClaimsDrawer();
         renderArenaModerationBar();
